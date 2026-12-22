@@ -5317,7 +5317,7 @@ impl App {
         self.review_db_stamp = review_db_stamp(&db_path);
         self.last_review_db_check = Instant::now();
 
-        if self.load_review_state(&db_path) {
+        if self.load_review_state(&db_path, false) {
             self.repair_review_comment_file_indexes();
             self.repair_review_editor_file_index();
             self.refresh_review_mention_picker();
@@ -6234,7 +6234,7 @@ impl App {
         self.review_mention_picker = None;
         let output = self.format_review_output();
         self.touch_review_state();
-        if !self.persist_review_session() {
+        if !self.persist_review_session() && self.review_session_has_changes() {
             return;
         }
         self.run_review_hooks(ReviewHookEvent::ReviewReady, Some(&output));
@@ -7582,11 +7582,17 @@ impl App {
             )
             .context("write review metadata")?;
         anyhow::ensure!(affected == 1, "review metadata was not written");
+        let importing = self.review_snapshot_pending
+            && (!require_live.is_empty() || self.review_comments != self.review_session_baseline);
+        if self.review_snapshot_pending && !importing {
+            return tx.commit().context("commit review transaction");
+        }
         // Apply transaction-time merges to the live session only after commit.
         let mut comments = self.review_comments.clone();
         let baseline = self
             .review_session_baseline
             .iter()
+            .filter(|_| !importing)
             .cloned()
             .map(|comment| (comment.id, comment))
             .collect::<BTreeMap<_, _>>();
@@ -7625,7 +7631,7 @@ impl App {
             for row in rows {
                 let (id, json) = row.context("read stored review comment")?;
                 anyhow::ensure!(
-                    !self.review_snapshot_pending,
+                    !importing,
                     "The destination review already has comments. Reload it and try again."
                 );
                 let comment = serde_json::from_str::<ReviewComment>(&json)
@@ -7920,7 +7926,7 @@ impl App {
             .iter()
             .map(|comment| comment.id)
             .collect::<FxHashSet<_>>();
-        if !self.load_review_state(&path) {
+        if !self.load_review_state(&path, self.review_snapshot_pending) {
             self.review_db_stamp = stamp;
             return false;
         }
@@ -7954,7 +7960,7 @@ impl App {
             return false;
         };
         let previous_key = std::mem::replace(&mut self.review_storage_key, fingerprint.to_string());
-        if !self.load_review_state(&path) {
+        if !self.load_review_state(&path, false) {
             self.review_storage_key = previous_key;
             return false;
         }
@@ -8051,11 +8057,12 @@ impl App {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        self.review_session_baseline = self.review_comments.clone();
         self.touch_review_state();
         true
     }
 
-    fn load_review_state(&mut self, path: &Path) -> bool {
+    fn load_review_state(&mut self, path: &Path, keep_pending_snapshot: bool) -> bool {
         if !path.exists() {
             return false;
         }
@@ -8098,6 +8105,9 @@ impl App {
                 return false;
             };
             comments.push(comment);
+        }
+        if keep_pending_snapshot && comments.is_empty() {
+            return false;
         }
         let mut reviewed_files = FxHashMap::default();
         let mut reviewed_stmt = match conn
@@ -11827,6 +11837,45 @@ mod tests {
     }
 
     #[test]
+    fn viewing_a_snapshot_does_not_import_it() {
+        let base = temp_path("viewing-snapshot");
+        let mut source = persistent_test_app(&base);
+        source.load_review_mode();
+        source.review_storage_key = "source".to_string();
+        let id = add_line_comment(&mut source, "source comment");
+
+        let mut viewer = persistent_test_app(&base);
+        viewer.load_review_mode();
+        assert!(viewer.load_review_snapshot_into_current_target("source"));
+        viewer.review_db_stamp = FileDiskStamp::default();
+        assert!(viewer.persist_review_session());
+        viewer.last_review_db_check = Instant::now() - Duration::from_secs(2);
+        assert!(!viewer.maybe_watch_reload_review_state());
+        assert_eq!(viewer.review_comment_count(), 1);
+        let reported_changes = viewer.review_session_has_changes();
+        let offered_discard = viewer.request_discard_review_session_changes();
+        viewer.review_delete_confirmation = None;
+        viewer.submit_review_and_quit();
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert!(
+            reopened.review_comments.is_empty(),
+            "viewing must not copy comments"
+        );
+        assert!(!reported_changes);
+        assert!(!offered_discard);
+        assert!(viewer.should_quit);
+        assert!(source
+            .set_review_comment_resolved_from_cli(id, true)
+            .unwrap()
+            .is_some());
+        assert!(reopened.load_review_snapshot_into_current_target("source"));
+        assert!(reopened.review_comments[0].resolved);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn concurrent_snapshot_import_does_not_replace_committed_comments() {
         let base = temp_path("concurrent-snapshot-import");
         let mut snapshot = persistent_test_app(&base);
@@ -11842,14 +11891,20 @@ mod tests {
         stale.load_review_mode();
         assert!(stale.load_review_snapshot_into_current_target("snapshot"));
 
+        let mut viewer = persistent_test_app(&base);
+        viewer.load_review_mode();
+        assert!(viewer.load_review_snapshot_into_current_target("snapshot"));
         assert!(winner
             .set_review_comment_resolved_from_cli(first, true)
             .unwrap()
             .is_some());
+        viewer.submit_review_and_quit();
+        assert!(viewer.should_quit);
+        assert!(!viewer.review_save_failed);
         assert!(stale
             .set_review_comment_resolved_from_cli(second, true)
             .is_err());
-        assert!(stale.review_session_baseline.is_empty());
+        assert!(stale.review_snapshot_pending);
 
         let mut loaded = persistent_test_app(&base);
         loaded.load_review_mode();
@@ -12624,6 +12679,30 @@ mod tests {
         unreviewed.enable_review_mode();
         assert!(!unreviewed.file_is_reviewed(0));
 
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn quit_requires_a_save_only_when_changes_are_pending() {
+        let base = temp_path("quit-after-failed-save");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let database = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_review_update BEFORE UPDATE ON reviews
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        app.submit_review_and_quit();
+        let clean_quit = app.should_quit;
+        app.should_quit = false;
+        app.review_comments.push(line_comment());
+        app.submit_review_and_quit();
+        assert!(!app.should_quit);
+        assert!(app.review_session_has_changes());
+        assert!(clean_quit, "a clean review can quit after a failed save");
         let _ = std::fs::remove_dir_all(base);
     }
 
