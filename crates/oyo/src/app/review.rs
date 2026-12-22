@@ -3343,7 +3343,9 @@ impl App {
             return false;
         }
         let resolved = !self.review_comments[comment_idx].resolved;
-        self.set_review_comment_resolved_at(comment_idx, resolved)
+        self.update_review_thread_resolution(comment_idx, resolved);
+        self.persist_review_session();
+        true
     }
 
     pub(crate) fn delete_review_comment_letter(&mut self, letter: char) -> bool {
@@ -3633,6 +3635,7 @@ impl App {
         let id = self.review_next_comment_id;
         self.review_next_comment_id = self.review_next_comment_id.saturating_add(1);
         let now = now_ts();
+        let index = self.review_comments.len();
         self.review_comments.push(ReviewComment {
             local_key: crate::app::review::new_review_local_key(),
             pending_snapshot: pending_snapshot.clone(),
@@ -3652,10 +3655,11 @@ impl App {
             updated_at: now,
         });
         self.touch_review_state();
-        self.persist_review_session();
+        self.try_persist_review_session(&[index])
+            .map_err(|error| format!("{error:#}"))?;
         self.run_review_hooks(ReviewHookEvent::CommentSaved, None);
         self.notify(ToastEvent::CommentSaved);
-        Ok(id)
+        Ok(self.review_comments[index].id)
     }
 
     pub(crate) fn edit_pull_request_comment(&mut self, id: u64) -> bool {
@@ -4011,7 +4015,11 @@ impl App {
         ));
     }
 
-    fn set_review_comment_resolved_at(&mut self, idx: usize, resolved: bool) -> bool {
+    fn update_review_thread_resolution(
+        &mut self,
+        idx: usize,
+        resolved: bool,
+    ) -> (Vec<usize>, Vec<usize>) {
         let pending_snapshot = self.review_live_diff().remote_snapshot.clone();
         let thread_key = self
             .review_comments
@@ -4027,15 +4035,19 @@ impl App {
                 .map(|comment| comment.id)
                 .collect::<FxHashSet<_>>()
         });
-        let mut changed = false;
-        for comment in &mut self.review_comments {
+        let mut members = Vec::new();
+        let mut changed = Vec::new();
+        for (index, comment) in self.review_comments.iter_mut().enumerate() {
             if comment.deleted
                 || thread_member_ids
                     .as_ref()
                     .is_some_and(|ids| !ids.contains(&comment.id))
                 || (thread_member_ids.is_none() && comment.id != comment_id)
-                || comment.resolved == resolved
             {
+                continue;
+            }
+            members.push(index);
+            if comment.resolved == resolved {
                 continue;
             }
             comment.resolution_snapshot = pending_snapshot.clone();
@@ -4046,13 +4058,12 @@ impl App {
                     .is_none_or(|remote| remote != resolved);
             }
             comment.updated_at = bumped_ts(comment.updated_at);
-            changed = true;
+            changed.push(index);
         }
-        if changed {
+        if !changed.is_empty() {
             self.touch_review_state();
-            self.persist_review_session();
         }
-        true
+        (members, changed)
     }
 
     fn toggle_review_comment_resolved_by_anchor(&mut self, anchor_key: String) -> bool {
@@ -4064,7 +4075,9 @@ impl App {
             return false;
         };
         let resolved = !self.review_comments[idx].resolved;
-        self.set_review_comment_resolved_at(idx, resolved)
+        self.update_review_thread_resolution(idx, resolved);
+        self.persist_review_session();
+        true
     }
 
     fn request_delete_comment_by_anchor(&mut self, anchor_key: String) -> bool {
@@ -5275,6 +5288,8 @@ impl App {
         self.review_diff_fingerprint = diff_fingerprint.clone();
         self.review_storage_key = self.compute_review_storage_key(&repo_root, &diff_fingerprint);
         self.review_session_created_at = now_ts();
+        self.review_save_failed = false;
+        self.review_snapshot_pending = false;
 
         if !self.review_persist_enabled {
             self.review_dir_path = None;
@@ -6203,9 +6218,10 @@ impl App {
         }
 
         self.touch_review_state();
-        self.persist_review_session();
-        self.run_review_hooks(ReviewHookEvent::CommentSaved, None);
-        self.notify(ToastEvent::CommentSaved);
+        if self.persist_review_session() {
+            self.run_review_hooks(ReviewHookEvent::CommentSaved, None);
+            self.notify(ToastEvent::CommentSaved);
+        }
     }
 
     pub fn submit_review_and_quit(&mut self) {
@@ -6217,9 +6233,11 @@ impl App {
         }
         self.review_mention_picker = None;
         let output = self.format_review_output();
-        self.run_review_hooks(ReviewHookEvent::ReviewReady, Some(&output));
         self.touch_review_state();
-        self.persist_review_session();
+        if !self.persist_review_session() {
+            return;
+        }
+        self.run_review_hooks(ReviewHookEvent::ReviewReady, Some(&output));
         self.notify(ToastEvent::ReviewSubmitted);
         self.should_quit = true;
     }
@@ -6524,7 +6542,6 @@ impl App {
             }
         }
         self.touch_review_state();
-        self.persist_review_session();
         Some(reply_ids.len())
     }
 
@@ -6532,8 +6549,10 @@ impl App {
         if self.remove_review_comment_cascade(id).is_none() {
             return false;
         }
-        self.run_review_hooks(ReviewHookEvent::CommentDeleted, None);
-        self.notify(ToastEvent::CommentDeleted);
+        if self.persist_review_session() {
+            self.run_review_hooks(ReviewHookEvent::CommentDeleted, None);
+            self.notify(ToastEvent::CommentDeleted);
+        }
         true
     }
 
@@ -7481,61 +7500,68 @@ impl App {
     }
 
     pub(crate) fn save_review_for_switch(&mut self) -> anyhow::Result<()> {
-        if !self.review_mode || !self.review_persist_enabled {
-            return Ok(());
-        }
-        self.persist_review_session();
-        if self.review_session_baseline != self.review_comments {
-            anyhow::bail!("Unable to save this review. Cancel and try again.");
-        }
-        let path = self
-            .review_db_path
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Review storage is unavailable."))?;
-        let conn = Self::review_db(path)?;
-        let stored: Option<String> = conn.query_row(
-            "SELECT editor_json FROM reviews WHERE review_key = ?1",
-            params![self.review_db_key()],
-            |row| row.get(0),
-        )?;
-        let expected = self
-            .review_editor
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()?;
-        if stored != expected {
-            anyhow::bail!("Unable to save the current draft. Cancel and try again.");
-        }
-        Ok(())
+        self.try_persist_review_session(&[])
     }
 
     pub(crate) fn retain_review_hook_warnings(&mut self, warnings: Vec<String>) {
         self.review_hook_warnings.extend(warnings);
     }
-    fn persist_review_session(&mut self) {
-        if !self.review_mode || !self.review_persist_enabled {
-            return;
+    fn persist_review_session(&mut self) -> bool {
+        match self.try_persist_review_session(&[]) {
+            Ok(()) => true,
+            Err(error) => {
+                self.notify(ToastEvent::SelectionActionFailed(format!(
+                    "Review has unsaved changes: {error:#}"
+                )));
+                false
+            }
         }
-        let Some(path) = self.review_db_path.clone() else {
-            return;
-        };
-        let Ok(mut conn) = Self::review_db(&path) else {
-            return;
-        };
-        let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate) else {
-            return;
-        };
+    }
+
+    fn try_persist_review_session(&mut self, require_live: &[usize]) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        if !self.review_mode || !self.review_persist_enabled {
+            return Ok(());
+        }
+        let path = self
+            .review_db_path
+            .clone()
+            .context("Review storage is unavailable")?;
+        let result = self
+            .write_review_session(&path, require_live)
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "Unable to save review database {}: {error:#}",
+                    path.display()
+                )
+            });
+        self.review_save_failed = result.is_err();
+        result
+    }
+
+    fn write_review_session(&mut self, path: &Path, require_live: &[usize]) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let mut conn = Self::review_db(path).context("open review database")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("begin review transaction")?;
         let now = now_ts();
         let review_key = self.review_db_key().to_string();
         let editor_json = self
             .review_editor
             .as_ref()
-            .and_then(|editor| serde_json::to_string(editor).ok());
+            .map(serde_json::to_string)
+            .transpose()
+            .context("serialize review editor")?;
         let target_json = self
             .review_target_metadata
             .as_ref()
-            .and_then(|target| serde_json::to_string(target).ok());
-        if tx
+            .map(serde_json::to_string)
+            .transpose()
+            .context("serialize review target")?;
+        let affected = tx
             .execute(
                 "INSERT INTO reviews (
                     review_key, repo_root, created_at, updated_at, editor_json, target_json
@@ -7554,18 +7580,17 @@ impl App {
                     target_json,
                 ],
             )
-            .is_err()
-        {
-            return;
-        }
+            .context("write review metadata")?;
+        anyhow::ensure!(affected == 1, "review metadata was not written");
+        // Apply transaction-time merges to the live session only after commit.
+        let mut comments = self.review_comments.clone();
         let baseline = self
             .review_session_baseline
             .iter()
             .cloned()
             .map(|comment| (comment.id, comment))
             .collect::<BTreeMap<_, _>>();
-        let current_ids = self
-            .review_comments
+        let current_ids = comments
             .iter()
             .map(|comment| comment.id)
             .collect::<BTreeSet<_>>();
@@ -7574,42 +7599,55 @@ impl App {
             .copied()
             .filter(|id| !current_ids.contains(id))
             .collect::<Vec<_>>();
-        let mut changed_indices = self
-            .review_comments
+        let mut changed_indices = comments
             .iter()
             .enumerate()
             .filter(|(_, comment)| baseline.get(&comment.id).is_none_or(|old| old != *comment))
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
 
+        let unchanged_required = require_live
+            .iter()
+            .filter(|index| !changed_indices.contains(index))
+            .map(|&index| (comments[index].id, comments[index].resolved))
+            .collect::<BTreeMap<_, _>>();
+        let mut matched_required = 0;
         let db_tombstones = {
-            let Ok(mut statement) =
-                tx.prepare("SELECT id, comment_json FROM comments WHERE review_key = ?1")
-            else {
-                return;
-            };
-            let Ok(rows) = statement.query_map(params![&review_key], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            }) else {
-                return;
-            };
+            let mut statement = tx
+                .prepare("SELECT id, comment_json FROM comments WHERE review_key = ?1")
+                .context("prepare stored review comments query")?;
+            let rows = statement
+                .query_map(params![&review_key], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .context("query stored review comments")?;
             let mut tombstones = BTreeMap::new();
             for row in rows {
-                let Ok((id, json)) = row else {
-                    return;
-                };
-                let Ok(comment) = serde_json::from_str::<ReviewComment>(&json) else {
-                    continue;
-                };
+                let (id, json) = row.context("read stored review comment")?;
+                anyhow::ensure!(
+                    !self.review_snapshot_pending,
+                    "The destination review already has comments. Reload it and try again."
+                );
+                let comment = serde_json::from_str::<ReviewComment>(&json)
+                    .with_context(|| format!("decode stored review comment {id}"))?;
+                if unchanged_required.get(&(id as u64)) == Some(&comment.resolved)
+                    && !comment.deleted
+                {
+                    matched_required += 1;
+                }
                 if id >= 0 && comment.deleted {
                     tombstones.insert(id as u64, comment);
                 }
             }
             tombstones
         };
+        anyhow::ensure!(
+            matched_required == unchanged_required.len(),
+            "Review comments changed concurrently. Reload the review and try again."
+        );
         let mut reconciled_tombstones = Vec::new();
         let mut reconciled_indices = BTreeSet::new();
-        for (index, comment) in self.review_comments.iter_mut().enumerate() {
+        for (index, comment) in comments.iter_mut().enumerate() {
             if comment.deleted || !baseline.contains_key(&comment.id) {
                 continue;
             }
@@ -7628,7 +7666,7 @@ impl App {
                 params![&review_key],
                 |row| row.get::<_, i64>(0),
             )
-            .unwrap_or(0)
+            .context("read maximum review comment ID")?
             .max(0) as u64;
         let mut used_ids = current_ids;
         let mut next_id = db_max_id
@@ -7638,31 +7676,27 @@ impl App {
 
         let mut id_remap = BTreeMap::new();
         for index in &changed_indices {
-            let id = self.review_comments[*index].id;
+            let id = comments[*index].id;
             if baseline.contains_key(&id) {
                 continue;
             }
-            let disk_comment = match tx
+            let disk_comment = tx
                 .query_row(
                     "SELECT comment_json FROM comments WHERE review_key = ?1 AND id = ?2",
                     params![&review_key, id as i64],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()
-            {
-                Ok(Some(json)) => match serde_json::from_str::<ReviewComment>(&json) {
-                    Ok(comment) => Some(comment),
-                    Err(_) => return,
-                },
-                Ok(None) => None,
-                Err(_) => return,
-            };
+                .context("check for a review comment ID collision")?
+                .map(|json| serde_json::from_str::<ReviewComment>(&json))
+                .transpose()
+                .with_context(|| format!("decode stored review comment {id}"))?;
             let Some(disk_comment) = disk_comment else {
                 continue;
             };
-            if review_comments_share_origin(&self.review_comments[*index], &disk_comment) {
+            if review_comments_share_origin(&comments[*index], &disk_comment) {
                 if disk_comment.deleted {
-                    self.review_comments[*index] = disk_comment.clone();
+                    comments[*index] = disk_comment.clone();
                     reconciled_tombstones.push(disk_comment);
                 }
                 continue;
@@ -7671,36 +7705,33 @@ impl App {
             while used_ids.contains(&next_id) {
                 next_id = next_id.saturating_add(1);
             }
-            self.review_comments[*index].id = next_id;
+            comments[*index].id = next_id;
             id_remap.insert(id, next_id);
             used_ids.insert(next_id);
             next_id = next_id.saturating_add(1);
         }
         if !id_remap.is_empty() {
             let remapped_ids = id_remap.values().copied().collect::<BTreeSet<_>>();
-            for index in 0..self.review_comments.len() {
+            for (index, comment) in comments.iter_mut().enumerate() {
                 let mut parent_remapped = false;
-                if let Some(parent_id) = self.review_comments[index].in_reply_to {
+                if let Some(parent_id) = comment.in_reply_to {
                     if let Some(new_parent_id) = id_remap.get(&parent_id).copied() {
-                        self.review_comments[index].in_reply_to = Some(new_parent_id);
+                        comment.in_reply_to = Some(new_parent_id);
                         parent_remapped = true;
                     }
                 }
-                let own_id_remapped = remapped_ids.contains(&self.review_comments[index].id);
-                if review_comment_is_reply(&self.review_comments[index])
-                    && (parent_remapped || own_id_remapped)
-                {
-                    if let Some(parent_id) = self.review_comments[index].in_reply_to {
-                        self.review_comments[index].anchor.anchor_key =
-                            format!("reply|{parent_id}|{}", self.review_comments[index].id);
+                let own_id_remapped = remapped_ids.contains(&comment.id);
+                if review_comment_is_reply(comment) && (parent_remapped || own_id_remapped) {
+                    if let Some(parent_id) = comment.in_reply_to {
+                        comment.anchor.anchor_key = format!("reply|{parent_id}|{}", comment.id);
                     } else {
-                        let parent_id = self.review_comments[index]
+                        let parent_id = comment
                             .provider
                             .as_ref()
                             .and_then(|provider| provider.in_reply_to_id.as_deref())
                             .map(str::to_owned)
                             .or_else(|| {
-                                self.review_comments[index]
+                                comment
                                     .anchor
                                     .anchor_key
                                     .strip_prefix("reply|")
@@ -7708,8 +7739,7 @@ impl App {
                                     .map(|(parent_id, _)| parent_id.to_string())
                             });
                         if let Some(parent_id) = parent_id {
-                            self.review_comments[index].anchor.anchor_key =
-                                format!("reply|{parent_id}|{}", self.review_comments[index].id);
+                            comment.anchor.anchor_key = format!("reply|{parent_id}|{}", comment.id);
                         }
                     }
                 }
@@ -7723,7 +7753,7 @@ impl App {
             .keys()
             .copied()
             .chain(
-                self.review_comments
+                comments
                     .iter()
                     .filter(|comment| comment.deleted)
                     .map(|comment| comment.id),
@@ -7731,11 +7761,7 @@ impl App {
             .collect::<BTreeSet<_>>();
         let mut tombstoned_remote_ids = db_tombstones
             .values()
-            .chain(
-                self.review_comments
-                    .iter()
-                    .filter(|comment| comment.deleted),
-            )
+            .chain(comments.iter().filter(|comment| comment.deleted))
             .filter_map(|comment| {
                 let provider = comment.provider.as_ref()?;
                 (!provider.comment_id.is_empty()).then(|| {
@@ -7750,7 +7776,7 @@ impl App {
             .collect::<BTreeSet<_>>();
         loop {
             let mut found = false;
-            for (index, comment) in self.review_comments.iter_mut().enumerate() {
+            for (index, comment) in comments.iter_mut().enumerate() {
                 if comment.deleted || !comment.can_edit {
                     continue;
                 }
@@ -7795,63 +7821,86 @@ impl App {
             }
         }
 
+        for &index in require_live {
+            let comment = &comments[index];
+            anyhow::ensure!(
+                !comment.deleted,
+                "Review comment {} was deleted concurrently",
+                comment.id
+            );
+        }
+
         for id in removed_ids {
             if db_tombstones.contains_key(&id) {
                 continue;
             }
-            if tx
+            let affected = tx
                 .execute(
                     "DELETE FROM comments WHERE review_key = ?1 AND id = ?2",
                     params![&review_key, id as i64],
                 )
-                .is_err()
-            {
-                return;
+                .with_context(|| format!("delete review comment {id}"))?;
+            if affected == 0 {
+                let exists = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM comments WHERE review_key = ?1 AND id = ?2)",
+                        params![&review_key, id as i64],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .with_context(|| format!("verify deletion of review comment {id}"))?;
+                anyhow::ensure!(!exists, "Review comment {id} was not deleted");
             }
         }
         for index in changed_indices {
-            let comment = &self.review_comments[index];
-            let Ok(comment_json) = serde_json::to_string(comment) else {
-                return;
-            };
-            if tx
+            let comment = &comments[index];
+            let comment_json = serde_json::to_string(comment)
+                .with_context(|| format!("serialize review comment {}", comment.id))?;
+            let affected = tx
                 .execute(
                     "INSERT INTO comments (review_key, id, comment_json, updated_at)
-                     VALUES (?1, ?2, ?3, ?4)
-                     ON CONFLICT(review_key, id) DO UPDATE SET
-                        comment_json = excluded.comment_json,
-                        updated_at = excluded.updated_at",
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(review_key, id) DO UPDATE SET
+                    comment_json = excluded.comment_json,
+                    updated_at = excluded.updated_at",
                     params![
                         &review_key,
                         comment.id as i64,
                         comment_json,
-                        comment.updated_at as i64,
+                        comment.updated_at as i64
                     ],
                 )
-                .is_err()
-            {
-                return;
-            }
+                .with_context(|| format!("write review comment {}", comment.id))?;
+            anyhow::ensure!(
+                affected == 1,
+                "Review comment {} was not written",
+                comment.id
+            );
         }
-        if tx.commit().is_ok() {
-            if !reconciled_tombstones.is_empty() {
-                self.touch_review_state();
-            }
-            self.review_session_baseline = self.review_comments.clone();
-            self.review_next_comment_id = self
-                .review_comments
-                .iter()
-                .map(|comment| comment.id)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
-            self.review_db_stamp = review_db_stamp(&path);
-            self.last_review_db_check = Instant::now();
+        tx.commit().context("commit review transaction")?;
+        self.review_snapshot_pending = false;
+        self.review_comments = comments;
+        if !reconciled_tombstones.is_empty() {
+            self.touch_review_state();
         }
+        self.review_session_baseline = self.review_comments.clone();
+        self.review_next_comment_id = self
+            .review_comments
+            .iter()
+            .map(|comment| comment.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.review_db_stamp = review_db_stamp(path);
+        self.last_review_db_check = Instant::now();
+        Ok(())
     }
 
     pub(crate) fn maybe_watch_reload_review_state(&mut self) -> bool {
-        if !self.review_mode || !self.review_persist_enabled || self.review_editor.is_some() {
+        if !self.review_mode
+            || !self.review_persist_enabled
+            || self.review_save_failed
+            || self.review_editor.is_some()
+        {
             return false;
         }
         let now = Instant::now();
@@ -7901,11 +7950,23 @@ impl App {
     }
 
     pub(crate) fn load_review_by_fingerprint(&mut self, fingerprint: &str) -> bool {
-        self.review_storage_key = fingerprint.to_string();
         let Some(path) = self.review_db_path.clone() else {
             return false;
         };
-        self.load_review_state(&path)
+        let previous_key = std::mem::replace(&mut self.review_storage_key, fingerprint.to_string());
+        if !self.load_review_state(&path) {
+            self.review_storage_key = previous_key;
+            return false;
+        }
+        self.review_session_baseline = self.review_comments.clone();
+        self.review_next_comment_id = self
+            .review_comments
+            .iter()
+            .map(|comment| comment.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        true
     }
 
     pub(crate) fn load_review_snapshot_into_current_target(&mut self, fingerprint: &str) -> bool {
@@ -7920,6 +7981,9 @@ impl App {
         let current_storage_key = self.review_storage_key.clone();
         let current_metadata = self.review_target_metadata.clone();
         let current_reviewed_files = self.reviewed_files.clone();
+        let current_baseline = std::mem::take(&mut self.review_session_baseline);
+        let current_next_id = self.review_next_comment_id;
+        let current_snapshot_pending = self.review_snapshot_pending;
         let mut comments = Vec::new();
         let mut seen = BTreeMap::new();
         let mut next_id = 1u64;
@@ -7968,10 +8032,14 @@ impl App {
         self.review_storage_key = current_storage_key;
         self.review_target_metadata = current_metadata;
         self.reviewed_files = current_reviewed_files;
+        self.review_session_baseline = current_baseline;
+        self.review_next_comment_id = current_next_id;
+        self.review_snapshot_pending = current_snapshot_pending;
         if comments.is_empty() {
             return false;
         }
         self.review_comments = comments;
+        self.review_snapshot_pending = true;
         self.review_editor = None;
         self.repair_review_comment_file_indexes();
         self.repair_review_editor_file_index();
@@ -7983,7 +8051,6 @@ impl App {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        self.review_session_baseline = self.review_comments.clone();
         self.touch_review_state();
         true
     }
@@ -8059,6 +8126,7 @@ impl App {
             .filter(|metadata| metadata.vcs == "remote")
             .or_else(|| target_json.and_then(|json| serde_json::from_str(&json).ok()));
         self.review_comments = comments;
+        self.review_snapshot_pending = false;
         self.reviewed_files = reviewed_files;
         if self.review_filter_to_current_diff {
             self.filter_review_comments_to_current_diff();
@@ -8419,23 +8487,21 @@ impl App {
         let index = self.review_comments.len();
         self.review_comments.push(comment);
         self.touch_review_state();
-        self.persist_review_session();
-        Ok(self
-            .review_comments
-            .get(index)
-            .map(|comment| comment.id)
-            .unwrap_or(id))
+        self.try_persist_review_session(&[index])
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(self.review_comments[index].id)
     }
 
-    pub fn edit_review_comment_from_cli(&mut self, id: u64, body: String) -> bool {
+    pub fn edit_review_comment_from_cli(&mut self, id: u64, body: String) -> anyhow::Result<bool> {
         let pending_snapshot = self.review_live_diff().remote_snapshot.clone();
-        let Some(comment) = self
+        let Some(index) = self
             .review_comments
-            .iter_mut()
-            .find(|comment| comment.id == id && !comment.deleted && comment.can_edit)
+            .iter()
+            .position(|comment| comment.id == id && !comment.deleted && comment.can_edit)
         else {
-            return false;
+            return Ok(false);
         };
+        let comment = &mut self.review_comments[index];
         comment.pending_snapshot = pending_snapshot;
         comment.body = body;
         if let Some(provider) = comment.provider.as_mut() {
@@ -8443,8 +8509,8 @@ impl App {
         }
         comment.updated_at = bumped_ts(comment.updated_at);
         self.touch_review_state();
-        self.persist_review_session();
-        true
+        self.try_persist_review_session(&[index])?;
+        Ok(true)
     }
 
     pub fn review_comment_delete_ids(&self, id: u64) -> Option<Vec<u64>> {
@@ -8457,8 +8523,12 @@ impl App {
             .map(|ids| ids.len().saturating_sub(1))
     }
 
-    pub fn remove_review_comment_from_cli(&mut self, id: u64) -> bool {
-        self.remove_review_comment_cascade(id).is_some()
+    pub fn remove_review_comment_from_cli(&mut self, id: u64) -> anyhow::Result<bool> {
+        if self.remove_review_comment_cascade(id).is_none() {
+            return Ok(false);
+        }
+        self.try_persist_review_session(&[])?;
+        Ok(true)
     }
 
     pub fn review_comment_is_reply_id(&self, id: u64) -> bool {
@@ -8468,13 +8538,24 @@ impl App {
             .is_some_and(review_comment_is_reply)
     }
 
-    pub fn set_review_comment_resolved_from_cli(&mut self, id: u64, resolved: bool) -> bool {
+    pub fn set_review_comment_resolved_from_cli(
+        &mut self,
+        id: u64,
+        resolved: bool,
+    ) -> anyhow::Result<Option<Vec<u64>>> {
         let Some(idx) = self.review_comments.iter().position(|comment| {
             comment.id == id && !comment.deleted && !review_comment_is_reply(comment)
         }) else {
-            return false;
+            return Ok(None);
         };
-        self.set_review_comment_resolved_at(idx, resolved)
+        let (members, changed) = self.update_review_thread_resolution(idx, resolved);
+        self.try_persist_review_session(&members)?;
+        Ok(Some(
+            changed
+                .into_iter()
+                .map(|index| self.review_comments[index].id)
+                .collect(),
+        ))
     }
 
     pub(crate) fn review_comments_for_sync(&mut self) -> Vec<ReviewComment> {
@@ -8817,18 +8898,19 @@ impl App {
                     .is_some_and(|remote| remote != comment.resolved);
             }
         }
-        let mut ids = Vec::new();
+        let mut indices = Vec::new();
         for mut comment in comments.drain(..) {
             if comment.id == 0 {
                 comment.id = self.review_next_comment_id;
                 self.review_next_comment_id = self.review_next_comment_id.saturating_add(1);
             }
-            ids.push(comment.id);
-            if let Some(existing) = self
+            if let Some(index) = self
                 .review_comments
-                .iter_mut()
-                .find(|existing| existing.id == comment.id)
+                .iter()
+                .position(|existing| existing.id == comment.id)
             {
+                indices.push(index);
+                let existing = &mut self.review_comments[index];
                 comment.local_key = existing.local_key.clone();
                 comment.pending_snapshot = existing
                     .pending_snapshot
@@ -8853,12 +8935,22 @@ impl App {
                 }
                 *existing = comment;
             } else {
+                indices.push(self.review_comments.len());
                 self.review_comments.push(comment);
             }
         }
         self.touch_review_state();
-        self.persist_review_session();
-        Ok(ids)
+        let live_indices = indices
+            .iter()
+            .copied()
+            .filter(|&index| !self.review_comments[index].deleted)
+            .collect::<Vec<_>>();
+        self.try_persist_review_session(&live_indices)
+            .map_err(|error| format!("{error:#}"))?;
+        Ok(indices
+            .into_iter()
+            .map(|index| self.review_comments[index].id)
+            .collect())
     }
 
     pub fn abandon_review_from_cli(&mut self) -> bool {
@@ -10292,7 +10384,7 @@ mod tests {
         app.enable_review_mode();
         let deleted_id = add_line_comment(&mut app, &"x".repeat(300_000));
         let live_id = add_line_comment(&mut app, "keep me");
-        assert!(app.remove_review_comment_from_cli(deleted_id));
+        assert!(app.remove_review_comment_from_cli(deleted_id).unwrap());
         let path = app.review_paths().db_file.unwrap();
         let bytes_with_tombstone = fs::metadata(&path).unwrap().len();
 
@@ -11032,15 +11124,23 @@ mod tests {
         assert!(created > 0);
         assert_eq!(created, updated);
 
-        assert!(app.edit_review_comment_from_cli(id, "second".to_string()));
+        assert!(app
+            .edit_review_comment_from_cli(id, "second".to_string())
+            .unwrap());
         let edited = app.review_comments[0].updated_at;
         assert!(edited > updated);
 
-        assert!(app.set_review_comment_resolved_from_cli(id, true));
+        assert!(app
+            .set_review_comment_resolved_from_cli(id, true)
+            .unwrap()
+            .is_some());
         let resolved = app.review_comments[0].updated_at;
         assert!(resolved > edited);
 
-        assert!(app.set_review_comment_resolved_from_cli(id, false));
+        assert!(app
+            .set_review_comment_resolved_from_cli(id, false)
+            .unwrap()
+            .is_some());
         assert!(app.review_comments[0].updated_at > resolved);
     }
 
@@ -11058,7 +11158,9 @@ mod tests {
             )
             .unwrap();
         let since = app.review_comments[0].updated_at;
-        assert!(app.edit_review_comment_from_cli(id, "second".to_string()));
+        assert!(app
+            .edit_review_comment_from_cli(id, "second".to_string())
+            .unwrap());
 
         let value: serde_json::Value =
             serde_json::from_str(&app.review_comments_json_filtered(&ReviewCommentFilter {
@@ -11070,7 +11172,7 @@ mod tests {
         assert_eq!(value["comments"][0]["changeType"], "updated");
         assert_eq!(value["comments"][0]["deleted"], serde_json::Value::Null);
 
-        assert!(app.remove_review_comment_from_cli(id));
+        assert!(app.remove_review_comment_from_cli(id).unwrap());
         let value: serde_json::Value =
             serde_json::from_str(&app.review_comments_json_filtered(&ReviewCommentFilter {
                 since: Some(since),
@@ -11107,17 +11209,26 @@ mod tests {
         app.review_comments = vec![first, reply, issue, local];
 
         assert!(app.review_comment_is_reply_id(2));
-        assert!(!app.set_review_comment_resolved_from_cli(2, true));
+        assert!(!app
+            .set_review_comment_resolved_from_cli(2, true)
+            .unwrap()
+            .is_some());
         assert!(!app.review_comments[0].resolved);
         assert!(!app.review_comments[1].resolved);
 
-        assert!(app.set_review_comment_resolved_from_cli(1, true));
+        assert!(app
+            .set_review_comment_resolved_from_cli(1, true)
+            .unwrap()
+            .is_some());
         assert!(app.review_comments[0].resolved);
         assert!(app.review_comments[1].resolved);
         assert!(!app.review_comments[2].resolved);
         assert!(!app.review_comments[3].resolved);
 
-        assert!(app.set_review_comment_resolved_from_cli(4, true));
+        assert!(app
+            .set_review_comment_resolved_from_cli(4, true)
+            .unwrap()
+            .is_some());
         assert!(app.review_comments[3].resolved);
 
         assert_eq!(
@@ -11716,6 +11827,38 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_snapshot_import_does_not_replace_committed_comments() {
+        let base = temp_path("concurrent-snapshot-import");
+        let mut snapshot = persistent_test_app(&base);
+        snapshot.load_review_mode();
+        snapshot.review_storage_key = "snapshot".to_string();
+        let first = add_line_comment(&mut snapshot, "first");
+        let second = add_line_comment(&mut snapshot, "second");
+
+        let mut winner = persistent_test_app(&base);
+        winner.load_review_mode();
+        assert!(winner.load_review_snapshot_into_current_target("snapshot"));
+        let mut stale = persistent_test_app(&base);
+        stale.load_review_mode();
+        assert!(stale.load_review_snapshot_into_current_target("snapshot"));
+
+        assert!(winner
+            .set_review_comment_resolved_from_cli(first, true)
+            .unwrap()
+            .is_some());
+        assert!(stale
+            .set_review_comment_resolved_from_cli(second, true)
+            .is_err());
+        assert!(stale.review_session_baseline.is_empty());
+
+        let mut loaded = persistent_test_app(&base);
+        loaded.load_review_mode();
+        assert!(loaded.review_comments[0].resolved);
+        assert!(!loaded.review_comments[1].resolved);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn inline_actions_ignore_comments_from_other_files() {
         let mut app = test_app();
         let mut comment = line_comment();
@@ -11742,7 +11885,7 @@ mod tests {
             .add_review_reply_from_cli(1, "Never send".to_string())
             .unwrap();
 
-        assert!(app.remove_review_comment_from_cli(reply_id));
+        assert!(app.remove_review_comment_from_cli(reply_id).unwrap());
         assert!(app
             .review_comments_for_sync()
             .iter()
@@ -12485,6 +12628,50 @@ mod tests {
     }
 
     #[test]
+    fn failed_interactive_save_keeps_pending_comment_and_baseline_for_retry() {
+        let base = temp_path("failed-interactive-save");
+        let mut interactive = persistent_test_app(&base);
+        interactive.enable_review_mode();
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert_eq!(add_line_comment(&mut external, "external"), 1);
+
+        let mut pending = line_comment();
+        pending.body = "pending".to_string();
+        interactive.review_comments.push(pending.clone());
+        let database = Connection::open(interactive.review_db_path.as_ref().unwrap()).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_insert BEFORE INSERT ON comments
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        assert!(!interactive.persist_review_session());
+        assert_eq!(interactive.review_comments, vec![pending]);
+        assert!(interactive.review_session_baseline.is_empty());
+        interactive.last_review_db_check = Instant::now() - Duration::from_secs(2);
+        assert!(!interactive.maybe_watch_reload_review_state());
+
+        database
+            .execute_batch("DROP TRIGGER reject_insert")
+            .unwrap();
+        assert!(interactive.persist_review_session());
+        assert_eq!(interactive.review_comments[0].id, 2);
+        assert_eq!(
+            interactive.review_session_baseline,
+            interactive.review_comments
+        );
+
+        let mut reloaded = persistent_test_app(&base);
+        reloaded.load_review_mode();
+        assert_eq!(reloaded.review_comments.len(), 2);
+        assert_eq!(reloaded.review_comments[0].body, "external");
+        assert_eq!(reloaded.review_comments[1].body, "pending");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn same_origin_comment_updates_in_place_without_id_remap() {
         let base = temp_path("same-origin-update");
         let mut writer = persistent_test_app(&base);
@@ -12678,13 +12865,18 @@ mod tests {
         let mut deleter = persistent_test_app(&base);
         deleter.load_review_mode();
 
-        assert!(deleter.remove_review_comment_from_cli(root_id));
+        assert!(deleter.remove_review_comment_from_cli(root_id).unwrap());
         stale_remover.review_comments.clear();
         stale_remover.persist_review_session();
-        assert!(stale.edit_review_comment_from_cli(root_id, "stale edit".to_string()));
-        let late_reply_id = late_reply_writer
+        assert!(stale
+            .edit_review_comment_from_cli(root_id, "stale edit".to_string())
+            .is_err());
+        stale.persist_review_session();
+        let late_reply_id = late_reply_writer.review_next_comment_id;
+        assert!(late_reply_writer
             .add_review_reply_from_cli(root_id, "late reply".to_string())
-            .unwrap();
+            .is_err());
+        late_reply_writer.persist_review_session();
         assert!(
             late_reply_writer
                 .review_comments
@@ -12748,11 +12940,13 @@ mod tests {
         stale.load_review_mode();
         let mut deleter = persistent_test_app(&base);
         deleter.load_review_mode();
-        assert!(deleter.remove_review_comment_from_cli(1));
+        assert!(deleter.remove_review_comment_from_cli(1).unwrap());
 
-        let reply_id = stale
+        let reply_id = stale.review_next_comment_id;
+        assert!(stale
             .add_review_reply_from_cli(1, "late provider reply".to_string())
-            .unwrap();
+            .is_err());
+        stale.persist_review_session();
         let reply = stale
             .review_comments
             .iter()
@@ -12830,7 +13024,9 @@ mod tests {
         let mut stale = persistent_test_app(&base);
         stale.load_review_mode();
 
-        assert!(editor.edit_review_comment_from_cli(id, "edited".to_string()));
+        assert!(editor
+            .edit_review_comment_from_cli(id, "edited".to_string())
+            .unwrap());
         assert_eq!(add_line_comment(&mut stale, "new"), 2);
 
         let mut loaded = persistent_test_app(&base);
@@ -12914,7 +13110,10 @@ mod tests {
             )
             .unwrap();
         assert!(!external.comments_tab_unseen);
-        assert!(external.set_review_comment_resolved_from_cli(id, true));
+        assert!(external
+            .set_review_comment_resolved_from_cli(id, true)
+            .unwrap()
+            .is_some());
 
         loaded.multi_diff.files.clear();
         loaded.last_review_db_check = Instant::now() - Duration::from_secs(2);

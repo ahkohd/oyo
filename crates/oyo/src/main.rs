@@ -7028,7 +7028,7 @@ fn handle_review_comment_command(
             let (target, comment_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
             let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
-            if !app.edit_review_comment_from_cli(comment_id, body.clone()) {
+            if !app.edit_review_comment_from_cli(comment_id, body.clone())? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
             if *json {
@@ -7083,7 +7083,7 @@ fn handle_review_comment_command(
                 }
                 anyhow::bail!("Pass --yes to remove a comment");
             }
-            if !app.remove_review_comment_from_cli(comment_id) {
+            if !app.remove_review_comment_from_cli(comment_id)? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
             if *json {
@@ -7110,11 +7110,11 @@ fn handle_review_comment_command(
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
-            if !app.set_review_comment_resolved_from_cli(comment_id, true) {
+            let Some(changed) = app.set_review_comment_resolved_from_cli(comment_id, true)? else {
                 anyhow::bail!("No comment matches id {comment_id}");
-            }
+            };
             if *json {
-                mutation_json(&app, vec![comment_id])
+                mutation_json(&app, changed)
             } else {
                 print_review_target_header(&app);
                 println!("Resolved comment {comment_id}.");
@@ -7133,11 +7133,11 @@ fn handle_review_comment_command(
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
-            if !app.set_review_comment_resolved_from_cli(comment_id, false) {
+            let Some(changed) = app.set_review_comment_resolved_from_cli(comment_id, false)? else {
                 anyhow::bail!("No comment matches id {comment_id}");
-            }
+            };
             if *json {
-                mutation_json(&app, vec![comment_id])
+                mutation_json(&app, changed)
             } else {
                 print_review_target_header(&app);
                 println!("Reopened comment {comment_id}.");
@@ -12985,7 +12985,10 @@ mod tests {
                 "done".to_string(),
             )
             .unwrap();
-        assert!(app.set_review_comment_resolved_from_cli(resolved, true));
+        assert!(app
+            .set_review_comment_resolved_from_cli(resolved, true)
+            .unwrap()
+            .is_some());
 
         let value = review_status_json_value(
             &app,

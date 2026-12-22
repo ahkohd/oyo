@@ -320,7 +320,10 @@ fn resolved_review_app() -> TestApp {
             "check this".to_string(),
         )
         .unwrap();
-    assert!(app.set_review_comment_resolved_from_cli(id, true));
+    assert!(app
+        .set_review_comment_resolved_from_cli(id, true)
+        .unwrap()
+        .is_some());
     app
 }
 

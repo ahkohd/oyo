@@ -9174,7 +9174,7 @@ mod tests {
                 "Deleted feedback".to_string(),
             )
             .unwrap();
-        assert!(app.remove_review_comment_from_cli(id));
+        assert!(app.remove_review_comment_from_cli(id).unwrap());
         app.no_changes_message = Some("No changes in range main..@.".to_string());
         app.watch = true;
         terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
