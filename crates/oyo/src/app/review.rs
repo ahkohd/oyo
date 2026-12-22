@@ -8,6 +8,7 @@ use crate::config::{
     ReviewHookStdin,
 };
 use crate::toasts::ToastEvent;
+use anyhow::Context;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use crossterm::event::KeyEvent;
 use keymap::{parser::parse_seq, ToKeyMap};
@@ -24,6 +25,12 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 use unicode_width::UnicodeWidthChar;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReviewModeInit {
+    Load { create: bool },
+    Abandon,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ReviewTargetKind {
@@ -5235,16 +5242,16 @@ impl App {
     }
 
     pub fn enable_review_mode(&mut self) {
-        self.configure_review_mode(true);
+        self.configure_review_mode(ReviewModeInit::Load { create: true });
         self.move_selection_off_hidden_reviewed_file();
     }
 
     pub fn load_review_mode(&mut self) {
-        self.configure_review_mode(false);
+        self.configure_review_mode(ReviewModeInit::Load { create: false });
         self.move_selection_off_hidden_reviewed_file();
     }
 
-    fn configure_review_mode(&mut self, create_missing: bool) {
+    pub(crate) fn configure_review_mode(&mut self, init: ReviewModeInit) {
         if !self.remote_manifest_complete() {
             return;
         }
@@ -5302,7 +5309,7 @@ impl App {
         self.review_db_stamp = review_db_stamp(&db_path);
         self.last_review_db_check = Instant::now();
 
-        if self.load_review_state(&db_path) {
+        if matches!(init, ReviewModeInit::Load { .. }) && self.load_review_state(&db_path) {
             self.repair_review_comment_file_indexes();
             self.repair_review_editor_file_index();
             self.refresh_review_mention_picker();
@@ -5328,7 +5335,7 @@ impl App {
         self.review_mention_picker = None;
         self.review_next_comment_id = 1;
         self.touch_review_state();
-        if create_missing {
+        if matches!(init, ReviewModeInit::Load { create: true }) {
             self.persist_review_session();
         }
     }
@@ -7449,11 +7456,21 @@ impl App {
     }
 
     fn review_db(path: &Path) -> rusqlite::Result<Connection> {
+        let conn = Self::open_review_db(path)?;
+        Self::init_review_db(&conn)?;
+        Ok(conn)
+    }
+
+    fn open_review_db(path: &Path) -> rusqlite::Result<Connection> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
+        Ok(conn)
+    }
+
+    fn init_review_db(conn: &Connection) -> rusqlite::Result<()> {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS reviews (
                 review_key TEXT PRIMARY KEY,
@@ -7476,8 +7493,7 @@ impl App {
                 diff_fingerprint TEXT NOT NULL,
                 PRIMARY KEY (review_key, file_path)
             );",
-        )?;
-        Ok(conn)
+        )
     }
 
     pub(crate) fn save_review_for_switch(&mut self) -> anyhow::Result<()> {
@@ -8861,41 +8877,74 @@ impl App {
         Ok(ids)
     }
 
-    pub fn abandon_review_from_cli(&mut self) -> bool {
-        let review_key = self.review_db_key().to_string();
-        let removed = self
-            .review_db_path
-            .as_ref()
-            .and_then(|path| Self::review_db(path).ok())
-            .map(|conn| {
-                let comments = conn
-                    .execute(
-                        "DELETE FROM comments WHERE review_key = ?1",
-                        params![&review_key],
-                    )
-                    .unwrap_or(0);
-                let reviewed_files = conn
-                    .execute(
-                        "DELETE FROM reviewed_files WHERE review_key = ?1",
-                        params![&review_key],
-                    )
-                    .unwrap_or(0);
-                let reviews = conn
-                    .execute(
-                        "DELETE FROM reviews WHERE review_key = ?1",
-                        params![&review_key],
-                    )
-                    .unwrap_or(0);
-                comments > 0 || reviewed_files > 0 || reviews > 0
-            })
-            .unwrap_or(false);
+    pub fn abandon_review_from_cli(&mut self) -> anyhow::Result<bool> {
+        let mut removed = false;
+        if self.review_persist_enabled {
+            let path = self
+                .review_db_path
+                .as_ref()
+                .context("Review storage is unavailable")?;
+            let mut conn = Self::open_review_db(path)
+                .with_context(|| format!("Failed to open review database {}", path.display()))?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .context("Failed to start review abandonment transaction")?;
+            Self::init_review_db(&tx).context("Failed to initialize review database")?;
+            let params = params![self.review_db_key()];
+            let target_json: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT target_json FROM reviews WHERE review_key = ?1",
+                    params,
+                    |row| row.get(0),
+                )
+                .optional()
+                .context("Failed to read saved review target")?;
+            let comments = tx
+                .execute("DELETE FROM comments WHERE review_key = ?1", params)
+                .context("Failed to delete review comments")?;
+            let reviewed_files = tx
+                .execute("DELETE FROM reviewed_files WHERE review_key = ?1", params)
+                .context("Failed to delete reviewed files")?;
+            let reviews = tx
+                .execute("DELETE FROM reviews WHERE review_key = ?1", params)
+                .context("Failed to delete review record")?;
+            // SQLite triggers can suppress a deletion without returning an error.
+            let records_remain: bool = tx
+                .query_row(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM comments WHERE review_key = ?1
+                        UNION ALL SELECT 1 FROM reviewed_files WHERE review_key = ?1
+                        UNION ALL SELECT 1 FROM reviews WHERE review_key = ?1
+                    )",
+                    params,
+                    |row| row.get(0),
+                )
+                .context("Failed to verify review abandonment")?;
+            anyhow::ensure!(
+                !records_remain,
+                "Failed to abandon review: review records remain"
+            );
+            tx.commit().context("Failed to commit review abandonment")?;
+            removed = comments > 0 || reviewed_files > 0 || reviews > 0;
+            if let Some(target_json) = target_json {
+                self.review_target_metadata = self
+                    .review_target_metadata
+                    .take()
+                    .filter(|metadata| metadata.vcs == "remote")
+                    .or_else(|| target_json.and_then(|json| serde_json::from_str(&json).ok()));
+            }
+            self.review_db_stamp = review_db_stamp(path);
+            self.last_review_db_check = Instant::now();
+        }
         self.review_comments.clear();
         self.reviewed_files.clear();
+        self.review_session_baseline.clear();
         self.review_editor = None;
         self.review_mention_picker = None;
+        self.active_review_comment_id = None;
         self.review_next_comment_id = 1;
         self.touch_review_state();
-        removed
+        Ok(removed)
     }
 
     fn review_file_index_for_path(&self, path: &str) -> Option<usize> {
@@ -12949,10 +12998,69 @@ mod tests {
         assert!(!loaded.maybe_watch_reload_review_state());
         assert!(!loaded.comments_tab_unseen);
 
-        assert!(loaded.abandon_review_from_cli());
+        assert!(loaded.abandon_review_from_cli().unwrap());
         assert_eq!(loaded.review_comment_count(), 0);
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_abandon_keeps_pending_review_state_until_commit() {
+        let base = temp_path("abandon-pending");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let id = add_line_comment(&mut app, "saved");
+        let anchor = app.review_comments[0].anchor.clone();
+        app.open_review_editor_state(anchor, Some(id), "pending draft".to_string());
+        app.review_comments[0].body = "pending edit".to_string();
+        app.active_review_comment_id = Some(id);
+        app.reviewed_files
+            .insert("new.txt".into(), "fingerprint".into());
+
+        let path = app.review_paths().db_file.unwrap();
+        let db = App::review_db(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_review BEFORE DELETE ON reviews
+             BEGIN SELECT RAISE(ABORT, 'injected review deletion failure'); END",
+        )
+        .unwrap();
+        let comments = app.review_comments.clone();
+        let baseline = app.review_session_baseline.clone();
+        assert_ne!(comments, baseline);
+        let files = app.reviewed_files.clone();
+        let draft = serde_json::to_value(&app.review_editor).unwrap();
+        assert!(!draft.is_null());
+        let next_id = app.review_next_comment_id;
+        let revision = app.review_revision;
+        let stamp = app.review_db_stamp;
+        let checked = app.last_review_db_check;
+
+        let error = app.abandon_review_from_cli().unwrap_err();
+        assert!(format!("{error:#}").contains("injected review deletion failure"));
+        assert_eq!(app.review_comments, comments);
+        assert_eq!(app.review_session_baseline, baseline);
+        assert_eq!(app.reviewed_files, files);
+        assert_eq!(serde_json::to_value(&app.review_editor).unwrap(), draft);
+        assert_eq!(app.active_review_comment_id, Some(id));
+        assert_eq!(app.review_next_comment_id, next_id);
+        assert_eq!(app.review_revision, revision);
+        assert_eq!(app.review_db_stamp, stamp);
+        assert_eq!(app.last_review_db_check, checked);
+
+        db.execute_batch("DROP TRIGGER reject_review").unwrap();
+        assert!(app.abandon_review_from_cli().unwrap());
+        assert!(app.review_comments.is_empty());
+        assert!(app.review_session_baseline.is_empty());
+        assert!(app.reviewed_files.is_empty());
+        assert!(app.review_editor.is_none());
+        assert!(app.active_review_comment_id.is_none());
+        assert_eq!(app.review_next_comment_id, 1);
+        assert!(app.review_revision > revision);
+        assert_eq!(app.review_db_stamp, review_db_stamp(&path));
+        assert!(app.last_review_db_check > checked);
+        assert!(!app.maybe_watch_reload_review_state());
+        drop(db);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
