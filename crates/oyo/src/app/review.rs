@@ -5499,9 +5499,10 @@ impl App {
         self.review_mention_picker = None;
         self.review_next_comment_id = 1;
         self.touch_review_state();
-        self.persist_review_session();
-        self.run_review_hooks(ReviewHookEvent::CommentsCleared, None);
-        self.notify(ToastEvent::CommentsCleared);
+        if self.persist_review_session() {
+            self.run_review_hooks(ReviewHookEvent::CommentsCleared, None);
+            self.notify(ToastEvent::CommentsCleared);
+        }
         true
     }
 
@@ -5618,10 +5619,11 @@ impl App {
             .unwrap_or(0)
             .saturating_add(1);
         self.touch_review_state();
-        self.persist_review_session();
-        self.notify(ToastEvent::SelectionActionStarted(
-            "Review changes discarded".to_string(),
-        ));
+        if self.persist_review_session() {
+            self.notify(ToastEvent::SelectionActionStarted(
+                "Review changes discarded".to_string(),
+            ));
+        }
         true
     }
 
@@ -12733,6 +12735,35 @@ mod tests {
         let mut reopened = persistent_test_app(&base);
         reopened.load_review_mode();
         assert_eq!(reopened.review_comment_count(), 1);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_clear_and_discard_report_save_errors() {
+        let base = temp_path("failed-clear-and-discard");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        add_line_comment(&mut app, "stored comment");
+        let database = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_review_update BEFORE UPDATE ON reviews
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        assert!(app.clear_all_review_comments_now());
+        let clear_message = app.toast_engine.current_message().unwrap().to_string();
+        assert!(app.discard_review_session_changes_now());
+        let discard_message = app.toast_engine.current_message().unwrap();
+        assert!(
+            discard_message.contains("injected failure"),
+            "{discard_message}"
+        );
+        assert!(
+            clear_message.contains("injected failure"),
+            "{clear_message}"
+        );
         let _ = std::fs::remove_dir_all(base);
     }
 
