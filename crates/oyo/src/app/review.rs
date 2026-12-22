@@ -5652,7 +5652,9 @@ impl App {
     }
 
     pub(crate) fn mark_review_session_clean(&mut self) {
-        self.review_session_baseline = self.review_comments.clone();
+        if !self.review_persist_enabled || !self.review_save_failed {
+            self.review_session_baseline = self.review_comments.clone();
+        }
     }
 
     pub(crate) fn toggle_comments_sidebar_overflow(&mut self) {
@@ -7524,17 +7526,18 @@ impl App {
         if !self.review_mode || !self.review_persist_enabled {
             return Ok(());
         }
-        let path = self
+        let result = self
             .review_db_path
             .clone()
-            .context("Review storage is unavailable")?;
-        let result = self
-            .write_review_session(&path, require_live)
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "Unable to save review database {}: {error:#}",
-                    path.display()
-                )
+            .context("Review storage is unavailable")
+            .and_then(|path| {
+                self.write_review_session(&path, require_live)
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "Unable to save review database {}: {error:#}",
+                            path.display()
+                        )
+                    })
             });
         self.review_save_failed = result.is_err();
         result
@@ -12703,6 +12706,33 @@ mod tests {
         assert!(!app.should_quit);
         assert!(app.review_session_has_changes());
         assert!(clean_quit, "a clean review can quit after a failed save");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_sync_save_does_not_mark_comments_clean() {
+        let base = temp_path("failed-sync-save");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let database = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_comment_insert BEFORE INSERT ON comments
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+
+        app.review_comments.push(line_comment());
+        assert!(!app.persist_review_session());
+        app.mark_review_session_clean();
+        database
+            .execute_batch("DROP TRIGGER reject_comment_insert")
+            .unwrap();
+        assert!(app.persist_review_session());
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comment_count(), 1);
         let _ = std::fs::remove_dir_all(base);
     }
 
