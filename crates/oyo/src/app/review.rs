@@ -8884,6 +8884,12 @@ impl App {
                 .review_db_path
                 .as_ref()
                 .context("Review storage is unavailable")?;
+            if !path
+                .try_exists()
+                .with_context(|| format!("Failed to inspect review database {}", path.display()))?
+            {
+                return Ok(false);
+            }
             let mut conn = Self::open_review_db(path)
                 .with_context(|| format!("Failed to open review database {}", path.display()))?;
             let tx = conn

@@ -234,6 +234,8 @@ fn abandon_preserves_noop_and_historical_row_semantics() {
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("No saved review."));
 
+    assert!(!db_path(&result).parent().unwrap().exists());
+
     let review = repo.seed("@");
     let path = db_path(&review);
     let before = rows(path);
