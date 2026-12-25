@@ -6320,8 +6320,13 @@ impl App {
         self.review_mention_picker = None;
         let output = self.format_review_output();
         self.touch_review_state();
-        if !self.persist_review_session() && self.review_session_has_changes() {
-            return;
+        if let Err(error) = self.save_review_for_switch() {
+            if self.review_session_has_changes() {
+                self.notify(ToastEvent::SelectionActionFailed(format!(
+                    "Review not saved. Press Ctrl-C to quit without saving. {error:#}"
+                )));
+                return;
+            }
         }
         self.run_review_hooks(ReviewHookEvent::ReviewReady, Some(&output));
         self.notify(ToastEvent::ReviewSubmitted);
@@ -13265,6 +13270,12 @@ mod tests {
         app.review_comments.push(line_comment());
         app.submit_review_and_quit();
         assert!(!app.should_quit);
+        let message = app.toast_engine.current_message().unwrap();
+        assert!(
+            message.contains("Ctrl-C to quit without saving"),
+            "{message}"
+        );
+        assert!(message.contains("injected failure"), "{message}");
         assert!(app.review_session_has_changes());
         assert!(clean_quit, "a clean review can quit after a failed save");
         let _ = std::fs::remove_dir_all(base);
