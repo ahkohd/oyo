@@ -297,6 +297,17 @@ fn review_comments_share_origin(left: &ReviewComment, right: &ReviewComment) -> 
         && left.anchor.side == right.anchor.side
 }
 
+/// Points an open reply draft at its parent after the parent got a new ID.
+fn remap_review_editor(editor: &mut ReviewEditorState, ids: &BTreeMap<u64, u64>, next_id: u64) {
+    let Some(reply) = editor.reply.as_mut() else {
+        return;
+    };
+    if let Some(parent_id) = reply.in_reply_to.and_then(|id| ids.get(&id)) {
+        reply.in_reply_to = Some(*parent_id);
+        editor.anchor.anchor_key = format!("reply|{parent_id}|{next_id}");
+    }
+}
+
 /// Keeps what another process stored in the fields this session did not change.
 fn keep_concurrent_edits(
     comment: &mut ReviewComment,
@@ -7841,6 +7852,17 @@ impl App {
             }
         }
 
+        let mut editor = self.review_editor.clone();
+        if let Some(editor) = editor.as_mut().filter(|_| !id_remap.is_empty()) {
+            remap_review_editor(editor, &id_remap, next_id);
+            let editor_json = serde_json::to_string(editor).context("serialize review editor")?;
+            tx.execute(
+                "UPDATE reviews SET editor_json = ?2 WHERE review_key = ?1",
+                params![&review_key, editor_json],
+            )
+            .context("write review editor")?;
+        }
+
         let mut tombstoned_ids = db_tombstones
             .keys()
             .copied()
@@ -7971,6 +7993,10 @@ impl App {
         tx.commit().context("commit review transaction")?;
         self.review_snapshot_pending = false;
         self.review_comments = comments;
+        self.review_editor = editor;
+        self.active_review_comment_id = self
+            .active_review_comment_id
+            .map(|id| id_remap.get(&id).copied().unwrap_or(id));
         if !reconciled_tombstones.is_empty() || kept_concurrent_edits {
             self.touch_review_state();
         }
@@ -13001,6 +13027,37 @@ mod tests {
         let provider = reopened.review_comments[0].provider.as_ref().unwrap();
         assert_eq!(provider.comment_id, "10");
         assert_eq!(provider.sync_state, "dirty");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn open_reply_draft_follows_a_pending_comment_to_its_new_id() {
+        let base = temp_path("reply-draft-remap");
+        let mut tui = persistent_test_app(&base);
+        tui.enable_review_mode();
+        fail_review_saves(&tui, true);
+        tui.start_line_comment();
+        type_and_save(&mut tui, "pending");
+        assert!(tui.review_save_failed);
+        fail_review_saves(&tui, false);
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert_eq!(add_line_comment(&mut external, "external"), 1);
+
+        assert!(tui.start_review_comment_reply(1));
+        tui.review_insert_char('r');
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        for app in [&mut tui, &mut reopened] {
+            app.review_save_editor();
+            let reply = app.review_comments.iter().find(|c| c.body == "r").unwrap();
+            let parent = app
+                .review_comments
+                .iter()
+                .find(|c| Some(c.id) == reply.in_reply_to)
+                .unwrap();
+            assert_eq!(parent.body, "pending");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
