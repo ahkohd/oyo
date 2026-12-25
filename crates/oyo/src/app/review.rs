@@ -365,6 +365,17 @@ fn keep_concurrent_edits(
     body || resolved || linked
 }
 
+/// Whether a stored comment is the copy of an inherited one.
+fn is_inherited_copy(stored: &ReviewComment, inherited: &ReviewComment) -> bool {
+    if inherited.local_key.is_empty() {
+        stored.id == inherited.id
+            && stored.created_at == inherited.created_at
+            && stored.anchor.file_path == inherited.anchor.file_path
+    } else {
+        stored.local_key == inherited.local_key
+    }
+}
+
 fn review_comment_can_reply(comment: &ReviewComment) -> bool {
     if comment.deleted {
         return false;
@@ -7584,14 +7595,193 @@ impl App {
     }
 
     pub(crate) fn save_review_for_switch(&mut self) -> anyhow::Result<()> {
-        self.try_persist_review_session(&[])
+        let result = self.try_persist_review_session(&[]);
+        if result.is_err() && self.move_changes_onto_stored_review() {
+            return self.try_persist_review_session(&[]);
+        }
+        result
+    }
+
+    /// Another process saved this review while the session still showed inherited
+    /// comments. Loads its comments and reapplies this session's changes to them.
+    fn move_changes_onto_stored_review(&mut self) -> bool {
+        if !self.review_snapshot_pending || self.review_comments == self.review_session_baseline {
+            return false;
+        }
+        let Some(path) = self.review_db_path.clone() else {
+            return false;
+        };
+        let ours = self.review_comments.clone();
+        let editor = self.review_editor.clone();
+        let target = self.review_target_metadata.clone();
+        if !self.load_review_state(&path, true) {
+            return false;
+        }
+        self.review_target_metadata = target;
+        self.repair_review_comment_file_indexes();
+        let stored = self.review_comments.clone();
+        let inherited = std::mem::replace(&mut self.review_session_baseline, stored.clone());
+        // IDs restart after a clear, so an equal ID alone does not make a comment inherited.
+        let is_from = |comment: &ReviewComment, base: &ReviewComment| {
+            comment.id == base.id && is_inherited_copy(comment, base)
+        };
+        // A deletion must not take another process's edit or reply with it.
+        let deletable = |row: &ReviewComment, base: &ReviewComment| {
+            row.body == base.body
+                && row.resolved == base.resolved
+                && !stored.iter().any(|reply| {
+                    let mut parents = std::iter::successors(reply.in_reply_to, |id| {
+                        stored.iter().find(|row| row.id == *id)?.in_reply_to
+                    });
+                    review_comment_is_reply(reply)
+                        && (parents.by_ref().take(stored.len()).any(|id| id == row.id)
+                            || !review_comment_is_reply(row)
+                                && review_thread_key(reply, &stored)
+                                    == review_thread_key(row, &stored))
+                        && !inherited.iter().any(|base| {
+                            is_inherited_copy(reply, base)
+                                && reply.body == base.body
+                                && reply.resolved == base.resolved
+                        })
+                })
+        };
+        self.review_comments.retain(|row| {
+            !inherited.iter().any(|base| {
+                is_inherited_copy(row, base)
+                    && !ours.iter().any(|comment| is_from(comment, base))
+                    && deletable(row, base)
+            })
+        });
+
+        let mut next_id = stored
+            .iter()
+            .map(|comment| comment.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut ids = BTreeMap::new();
+        let mut set_threads = BTreeSet::new();
+        let mut new_replies = BTreeSet::new();
+        for comment in &ours {
+            let mut added = comment.clone();
+            if let Some(base) = inherited.iter().find(|base| is_from(comment, base)) {
+                let changed = comment.body != base.body
+                    || comment.resolved != base.resolved
+                    || comment.deleted != base.deleted
+                    || comment.provider != base.provider;
+                let row = self
+                    .review_comments
+                    .iter_mut()
+                    .find(|row| is_inherited_copy(row, base));
+                if let Some(row) = row {
+                    ids.insert(comment.id, row.id);
+                    let edited = comment.body != base.body && !comment.deleted;
+                    if !changed
+                        || (row.deleted && !edited)
+                        || (comment.deleted && !deletable(row, base))
+                    {
+                        continue;
+                    }
+                    let conflict = edited
+                        && (row.deleted || (row.body != base.body && row.body != comment.body));
+                    if !conflict {
+                        added.id = row.id;
+                        added.local_key.clone_from(&row.local_key);
+                        added.in_reply_to = row.in_reply_to;
+                        added.anchor = row.anchor.clone();
+                        keep_concurrent_edits(&mut added, base, row);
+                        if comment.resolved != base.resolved {
+                            set_threads.insert(added.id);
+                        }
+                        *row = added;
+                        continue;
+                    }
+                    // Keep both texts: ours becomes a separate comment.
+                    added.local_key = new_review_local_key();
+                    added.provider = None;
+                } else if !changed
+                    && !ours.iter().any(|reply| {
+                        reply.in_reply_to == Some(comment.id)
+                            && !inherited.iter().any(|base| is_from(reply, base))
+                    })
+                {
+                    continue;
+                }
+            }
+            if added.deleted {
+                continue;
+            }
+            added.id = next_id;
+            next_id = next_id.saturating_add(1);
+            ids.entry(comment.id).or_insert(added.id);
+            added.in_reply_to = added
+                .in_reply_to
+                .map(|id| ids.get(&id).copied().unwrap_or(id));
+            if let Some(parent_id) = added.in_reply_to {
+                added.anchor.anchor_key = format!("reply|{parent_id}|{}", added.id);
+            }
+            let thread = review_thread_key(&added, &self.review_comments);
+            let parent_deleted = review_comment_is_reply(&added)
+                && self.review_comments.iter().any(|row| {
+                    row.deleted
+                        && (Some(row.id) == added.in_reply_to
+                            || !review_comment_is_reply(row)
+                                && thread.is_some()
+                                && review_thread_key(row, &self.review_comments) == thread)
+                });
+            if parent_deleted {
+                // The deletion would take the typed text with it.
+                added.in_reply_to = None;
+                added.provider = None;
+            }
+            new_replies.insert(added.id);
+            self.review_comments.push(added);
+        }
+        // Replies share the resolved state of their thread.
+        let comments = self.review_comments.clone();
+        for reply in &mut self.review_comments {
+            if reply.deleted || !review_comment_is_reply(reply) {
+                continue;
+            }
+            let thread = review_thread_key(reply, &comments);
+            let root = comments.iter().find(|row| {
+                !review_comment_is_reply(row)
+                    && thread.is_some()
+                    && review_thread_key(row, &comments) == thread
+            });
+            let Some(root) = root.filter(|root| {
+                root.resolved != reply.resolved
+                    && (set_threads.contains(&root.id) || new_replies.contains(&reply.id))
+            }) else {
+                continue;
+            };
+            reply.resolved = root.resolved;
+            reply
+                .resolution_snapshot
+                .clone_from(&root.resolution_snapshot);
+            if let (Some(provider), Some(root)) = (&mut reply.provider, &root.provider) {
+                provider.resolved_dirty = root.resolved_dirty;
+            }
+            reply.updated_at = bumped_ts(reply.updated_at);
+        }
+
+        self.review_editor = editor;
+        if let Some(editor) = self.review_editor.as_mut() {
+            remap_review_editor(editor, &ids, next_id);
+        }
+        self.active_review_comment_id = self
+            .active_review_comment_id
+            .and_then(|id| ids.get(&id).copied());
+        self.review_next_comment_id = next_id;
+        self.touch_review_state();
+        true
     }
 
     pub(crate) fn retain_review_hook_warnings(&mut self, warnings: Vec<String>) {
         self.review_hook_warnings.extend(warnings);
     }
     fn persist_review_session(&mut self) -> bool {
-        match self.try_persist_review_session(&[]) {
+        match self.save_review_for_switch() {
             Ok(()) => true,
             Err(error) => {
                 self.notify(ToastEvent::SelectionActionFailed(format!(
@@ -12039,6 +12229,251 @@ mod tests {
         loaded.load_review_mode();
         assert!(loaded.review_comments[0].resolved);
         assert!(!loaded.review_comments[1].resolved);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A TUI and another process that both show "first" and "second" from another review.
+    fn inherited_review(base: &Path) -> (App, App) {
+        inherited_from(base, |source| {
+            add_line_comment(source, "first");
+            add_line_comment(source, "second");
+        })
+    }
+
+    /// The same with one thread: "root", its reply and a reply to that reply.
+    fn inherited_thread(base: &Path) -> (App, App) {
+        inherited_from(base, |source| {
+            add_line_comment(source, "root");
+            for parent in [1, 2] {
+                source
+                    .add_review_reply_from_cli(parent, format!("reply to {parent}"))
+                    .unwrap();
+            }
+        })
+    }
+
+    fn inherited_from(base: &Path, fill: impl FnOnce(&mut App)) -> (App, App) {
+        let mut source = persistent_test_app(base);
+        source.load_review_mode();
+        source.review_storage_key = "source".to_string();
+        fill(&mut source);
+        let open = || {
+            let mut app = persistent_test_app(base);
+            app.load_review_mode();
+            assert!(app.load_review_snapshot_into_current_target("source"));
+            app
+        };
+        (open(), open())
+    }
+
+    #[test]
+    fn typed_comments_survive_another_process_saving_an_inherited_review_first() {
+        let base = temp_path("inherited-review-typing");
+        let (mut tui, mut external) = inherited_review(&base);
+        tui.open_review_editor(ReviewAnchor {
+            anchor_key: "line|new.txt|new|2".to_string(),
+            ..line_comment().anchor
+        });
+        tui.review_insert_char('t');
+        assert!(external
+            .set_review_comment_resolved_from_cli(1, true)
+            .unwrap());
+        assert_eq!(add_line_comment(&mut external, "external"), 3);
+        type_and_save(&mut tui, "yped");
+        assert!(!tui.review_save_failed);
+        tui.submit_review_and_quit();
+        assert!(tui.should_quit);
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        let comments = reopened
+            .review_comments
+            .iter()
+            .map(|c| (c.id, c.body.as_str(), c.resolved, c.in_reply_to))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            comments,
+            [
+                (1, "first", true, None),
+                (2, "second", false, None),
+                (3, "external", false, None),
+                (4, "typed", false, None),
+            ]
+        );
+        assert_eq!(tui.review_comment_count(), 4);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn changes_to_inherited_comments_do_not_overwrite_another_process() {
+        let base = temp_path("inherited-review-changes");
+        let edit = |app: &mut App, id, body: &str| {
+            assert!(app
+                .edit_review_comment_from_cli(id, body.to_string())
+                .unwrap());
+        };
+        // The TUI edits "first" and clears the rest. The other process edits both.
+        let (mut tui, mut external) = inherited_review(&base);
+        edit(&mut external, 1, "first, theirs");
+        edit(&mut external, 2, "second, theirs");
+        tui.review_comments[0].body = "first, ours".to_string();
+        tui.review_comments.remove(1);
+        assert!(tui.persist_review_session());
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        let bodies = reopened
+            .review_comments
+            .iter()
+            .map(|c| c.body.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(bodies, ["first, theirs", "second, theirs", "first, ours"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_reply_to_an_inherited_comment_joins_the_state_of_its_thread() {
+        let base = temp_path("inherited-review-reply");
+        let (mut tui, mut external) = inherited_review(&base);
+        assert!(tui.start_review_comment_reply(1));
+        tui.review_insert_char('r');
+        assert!(external
+            .set_review_comment_resolved_from_cli(1, true)
+            .unwrap());
+        tui.review_save_editor();
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        let reply = &reopened.review_comments[2];
+        assert_eq!((reply.body.as_str(), reply.in_reply_to), ("r", Some(1)));
+        assert!(reply.resolved);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn an_edit_survives_another_process_deleting_the_inherited_comment() {
+        let base = temp_path("inherited-review-deleted");
+        let (mut tui, mut external) = inherited_review(&base);
+        assert!(tui.open_review_editor_for_id(1));
+        assert!(external.remove_review_comment_from_cli(1).unwrap());
+        type_and_save(&mut tui, ", edited");
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert!(reopened.review_comments[0].deleted);
+        assert_eq!(reopened.review_comments[2].body, "first, edited");
+        assert!(!reopened.review_comments[2].deleted);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn typed_replies_survive_another_process_deleting_the_inherited_thread() {
+        let base = temp_path("inherited-review-deleted-thread");
+        for new in [true, false] {
+            let (mut tui, mut external) = inherited_thread(&base);
+            if new {
+                assert!(tui.start_review_comment_reply(1));
+            } else {
+                assert!(tui.open_review_editor_for_id(2));
+            }
+            tui.review_insert_char('!');
+            assert!(external.remove_review_comment_from_cli(1).unwrap());
+            tui.review_save_editor();
+
+            let mut reopened = persistent_test_app(&base);
+            reopened.load_review_mode();
+            let live = reopened
+                .review_comments
+                .iter()
+                .filter(|c| !c.deleted)
+                .map(|c| c.body.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(live, [if new { "!" } else { "reply to 1!" }]);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn a_failed_draft_save_does_not_attach_the_reply_to_a_deleted_thread() {
+        let base = temp_path("inherited-review-draft");
+        let (mut tui, mut external) = inherited_thread(&base);
+        assert!(tui.start_review_comment_reply(1));
+        tui.review_insert_char('a');
+        assert!(external.remove_review_comment_from_cli(1).unwrap());
+        fail_review_saves(&tui, true);
+        tui.review_insert_char('b');
+        fail_review_saves(&tui, false);
+        tui.review_save_editor();
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comment_count(), 1);
+        assert_eq!(reopened.review_comments.last().unwrap().body, "ab");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_new_comment_after_a_failed_clear_does_not_replace_an_inherited_one() {
+        let base = temp_path("inherited-review-clear");
+        let (mut tui, mut external) = inherited_review(&base);
+        assert!(tui.persist_review_session());
+        fail_review_saves(&tui, true);
+        assert!(tui.clear_all_review_comments_now());
+        tui.open_review_editor(ReviewAnchor {
+            anchor_key: "line|new.txt|new|2".to_string(),
+            ..line_comment().anchor
+        });
+        type_and_save(&mut tui, "new issue");
+        assert_eq!(tui.review_comments[0].id, 1);
+        fail_review_saves(&tui, false);
+        assert!(external
+            .set_review_comment_resolved_from_cli(1, true)
+            .unwrap());
+        tui.submit_review_and_quit();
+        assert!(tui.should_quit);
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        let comments = reopened
+            .review_comments
+            .iter()
+            .map(|c| (c.body.as_str(), c.resolved))
+            .collect::<Vec<_>>();
+        assert_eq!(comments, [("first", true), ("new issue", false)]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn resolving_an_inherited_thread_includes_a_reply_saved_by_another_process() {
+        let base = temp_path("inherited-review-resolve");
+        let (mut tui, mut external) = inherited_thread(&base);
+        external
+            .add_review_reply_from_cli(1, "external".to_string())
+            .unwrap();
+        let anchor_key = tui.review_comments[0].anchor.anchor_key.clone();
+        assert!(tui.toggle_review_comment_resolved_by_anchor(anchor_key));
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comments.len(), 4);
+        assert!(reopened.review_comments.iter().all(|c| c.resolved));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn deleting_an_inherited_thread_keeps_a_reply_edited_by_another_process() {
+        let base = temp_path("inherited-review-thread");
+        let (mut tui, mut external) = inherited_thread(&base);
+        assert!(tui.request_delete_comment_by_id(1));
+        assert!(external
+            .edit_review_comment_from_cli(3, "edited elsewhere".to_string())
+            .unwrap());
+        tui.confirm_review_delete();
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comment_count(), 3);
+        assert_eq!(reopened.review_comments[2].body, "edited elsewhere");
         let _ = std::fs::remove_dir_all(base);
     }
 
