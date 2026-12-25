@@ -956,9 +956,13 @@ fn resolve_control_target(
     seq: u64,
     config: &config::Config,
     args: &Args,
+    save_previous: impl FnOnce() -> Result<()>,
 ) -> ControlTargetResolution {
     match build_diff_from_input_mode(&mode, config, args) {
-        Ok(Some(_)) => ControlTargetResolution::Reload(mode, seq),
+        Ok(Some(_)) => match save_previous() {
+            Ok(()) => ControlTargetResolution::Reload(mode, seq),
+            Err(error) => ControlTargetResolution::Failed(error.to_string()),
+        },
         Ok(None) => ControlTargetResolution::NoChanges,
         Err(error) => ControlTargetResolution::Failed(error.to_string()),
     }
@@ -2153,18 +2157,6 @@ fn review_author_from_values(
     Ok(review_author(name, email, author_type, usernames))
 }
 
-fn apply_review_storage_to_app(
-    app: &mut App,
-    config: &config::Config,
-    args: &Args,
-    workspace_root: Option<PathBuf>,
-) {
-    let base = review_base_dir(config, args, workspace_root.as_deref());
-    app.set_review_author(review_author_for_workspace(workspace_root.as_deref()));
-    app.set_review_workspace_root(workspace_root);
-    app.set_review_base_dir(Some(base));
-}
-
 fn run_jj(repo_root: &Path, args: &[&str]) -> Result<String> {
     let output = ProcessCommand::new("jj")
         .current_dir(repo_root)
@@ -3059,9 +3051,16 @@ fn configure_review_state_for_app(
     input_mode: &InputMode,
     revision: Option<&str>,
     pr: Option<&ProviderPr>,
-    create: bool,
+    init: app::review::ReviewModeInit,
 ) -> Result<()> {
-    apply_review_storage_to_app(app, config, args, workspace_root);
+    use app::review::ReviewModeInit;
+
+    let base = review_base_dir(config, args, workspace_root.as_deref());
+    if matches!(init, ReviewModeInit::Load { .. }) {
+        app.set_review_author(review_author_for_workspace(workspace_root.as_deref()));
+    }
+    app.set_review_workspace_root(workspace_root);
+    app.set_review_base_dir(Some(base));
     let mut local_metadata = review_target_metadata_for_input_mode(input_mode);
     local_metadata.remote_snapshot = app.multi_diff.remote_snapshot.clone();
     if let Some(target) = local_metadata
@@ -3083,13 +3082,16 @@ fn configure_review_state_for_app(
             | InputMode::GitFile { .. }
             | InputMode::JjFile { .. }
     ));
-    if create {
-        app.enable_review_mode();
-    } else {
-        app.load_review_mode();
+    match init {
+        ReviewModeInit::Load { create: true } => app.enable_review_mode(),
+        ReviewModeInit::Load { create: false } => app.load_review_mode(),
+        ReviewModeInit::Abandon => app.configure_review_mode(init),
     }
     if pr.is_some() || matches!(input_mode, InputMode::Remote { .. }) {
         app.set_review_target_metadata(Some(target_metadata.clone()));
+    }
+    if matches!(init, ReviewModeInit::Abandon) {
+        return Ok(());
     }
     if let InputMode::JjRevision { rev } = input_mode {
         if !app.review_has_stored_comments() && rev.contains("..") {
@@ -3132,7 +3134,7 @@ fn configure_remote_review_when_ready(
             },
             None,
             None,
-            true,
+            app::review::ReviewModeInit::Load { create: true },
         );
     }
     let review_config = config.clone();
@@ -3149,7 +3151,7 @@ fn configure_remote_review_when_ready(
             },
             None,
             None,
-            true,
+            app::review::ReviewModeInit::Load { create: true },
         )
     }));
     Ok(())
@@ -3168,7 +3170,13 @@ fn review_app_for_target(
     revision: Option<&str>,
     create: bool,
 ) -> Result<App> {
-    review_app_for_target_and_pr(config, args, revision, None, create)
+    review_app_for_target_and_pr(
+        config,
+        args,
+        revision,
+        None,
+        app::review::ReviewModeInit::Load { create },
+    )
 }
 
 fn review_app_for_target_and_pr(
@@ -3176,7 +3184,7 @@ fn review_app_for_target_and_pr(
     args: &Args,
     revision: Option<&str>,
     pr: Option<&ProviderPr>,
-    create: bool,
+    init: app::review::ReviewModeInit,
 ) -> Result<App> {
     let input_mode = review_input_mode(revision, args)?;
     let built = build_diff_from_input_mode(&input_mode, config, args)?
@@ -3197,7 +3205,7 @@ fn review_app_for_target_and_pr(
         &input_mode,
         revision,
         pr,
-        create,
+        init,
     )?;
     Ok(app)
 }
@@ -5587,7 +5595,13 @@ fn review_app_for_pr(
     pr: &ProviderPr,
     create: bool,
 ) -> Result<App> {
-    review_app_for_target_and_pr(config, args, Some(revision), Some(pr), create)
+    review_app_for_target_and_pr(
+        config,
+        args,
+        Some(revision),
+        Some(pr),
+        app::review::ReviewModeInit::Load { create },
+    )
 }
 
 #[derive(Debug)]
@@ -7028,7 +7042,7 @@ fn handle_review_comment_command(
             let (target, comment_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
             let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
-            if !app.edit_review_comment_from_cli(comment_id, body.clone()) {
+            if !app.edit_review_comment_from_cli(comment_id, body.clone())? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
             if *json {
@@ -7083,7 +7097,7 @@ fn handle_review_comment_command(
                 }
                 anyhow::bail!("Pass --yes to remove a comment");
             }
-            if !app.remove_review_comment_from_cli(comment_id) {
+            if !app.remove_review_comment_from_cli(comment_id)? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
             if *json {
@@ -7110,7 +7124,7 @@ fn handle_review_comment_command(
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
-            if !app.set_review_comment_resolved_from_cli(comment_id, true) {
+            if !app.set_review_comment_resolved_from_cli(comment_id, true)? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
             if *json {
@@ -7133,7 +7147,7 @@ fn handle_review_comment_command(
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
-            if !app.set_review_comment_resolved_from_cli(comment_id, false) {
+            if !app.set_review_comment_resolved_from_cli(comment_id, false)? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
             if *json {
@@ -7461,8 +7475,16 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
         }) => {
             let explicit = combine_review_targets(&[revision.as_deref(), target.as_deref()])?;
             let target = resolve_review_target(config, args, explicit.as_deref())?;
-            let mut app = review_app_for_target(config, args, target.as_deref(), false)?;
-            let removed = app.abandon_review_from_cli();
+            let mut app = review_app_for_target_and_pr(
+                config,
+                args,
+                target.as_deref(),
+                None,
+                app::review::ReviewModeInit::Abandon,
+            )?;
+            let removed = app
+                .abandon_review_from_cli()
+                .map_err(|error| anyhow!("{error:#}"))?;
             if *json {
                 abandon_json(&app, removed)
             } else if removed {
@@ -7998,7 +8020,7 @@ fn run() -> Result<()> {
                     &input_mode,
                     None,
                     None,
-                    true,
+                    app::review::ReviewModeInit::Load { create: true },
                 )?;
                 app.start_content_loading();
 
@@ -8196,7 +8218,7 @@ fn run() -> Result<()> {
                 &input_mode,
                 None,
                 None,
-                true,
+                app::review::ReviewModeInit::Load { create: true },
             )?;
             app.start_content_loading();
 
@@ -9028,7 +9050,9 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
             }
             if let Some((target, seq)) = poll.target {
                 match input_mode_for_control_target(target, args) {
-                    Ok(mode) => match resolve_control_target(mode, seq, config, args) {
+                    Ok(mode) => match resolve_control_target(mode, seq, config, args, || {
+                        app.save_review_for_switch()
+                    }) {
                         ControlTargetResolution::Reload(mode, seq) => {
                             return Ok(AppExit::Reload(mode, seq));
                         }
@@ -12422,10 +12446,34 @@ mod tests {
             1,
             &config::Config::default(),
             &args,
+            || Ok(()),
         );
         assert!(matches!(
             outcome,
             ControlTargetResolution::Failed(message) if message.contains("Failed to read old file")
+        ));
+    }
+
+    #[test]
+    fn control_target_fails_when_the_current_review_cannot_be_saved() {
+        let args = Args::try_parse_from(["oy"]).unwrap();
+        let old_file = temp_path("control-target-save");
+        std::fs::write(&old_file, "old\n").unwrap();
+        let outcome = resolve_control_target(
+            InputMode::GitExternal {
+                display_path: PathBuf::from("file.txt"),
+                old_file: old_file.clone(),
+                new_file: PathBuf::from("/dev/null"),
+            },
+            1,
+            &config::Config::default(),
+            &args,
+            || anyhow::bail!("save failed"),
+        );
+        let _ = std::fs::remove_file(old_file);
+        assert!(matches!(
+            outcome,
+            ControlTargetResolution::Failed(message) if message == "save failed"
         ));
     }
 
@@ -12985,7 +13033,9 @@ mod tests {
                 "done".to_string(),
             )
             .unwrap();
-        assert!(app.set_review_comment_resolved_from_cli(resolved, true));
+        assert!(app
+            .set_review_comment_resolved_from_cli(resolved, true)
+            .unwrap());
 
         let value = review_status_json_value(
             &app,

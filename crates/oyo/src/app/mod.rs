@@ -1130,6 +1130,8 @@ pub struct App {
     pub selection_actions: Vec<SelectionActionConfig>,
     /// Non-fatal review hook warnings to print after TUI exits.
     review_hook_warnings: Vec<String>,
+    review_save_failed: bool,
+    review_snapshot_pending: bool,
     /// Last matched display index for search navigation
     search_last_target: Option<usize>,
     /// Pending scroll to a search target
@@ -1671,6 +1673,8 @@ impl App {
             review_sync_status: None,
             selection_actions: Vec::new(),
             review_hook_warnings: Vec::new(),
+            review_save_failed: false,
+            review_snapshot_pending: false,
             search_last_target: None,
             needs_scroll_to_search: false,
             search_target: None,
