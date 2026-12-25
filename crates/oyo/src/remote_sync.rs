@@ -196,6 +196,23 @@ impl RemoteReviewContext {
     }
 }
 
+/// Skips rows that this version cannot decode: they must not block other comments.
+pub(crate) fn saved_draft(
+    review_db: &rusqlite::Connection,
+    local_key: &str,
+) -> rusqlite::Result<Option<ReviewComment>> {
+    let drafts = review_db
+        .prepare(
+            "SELECT comment_json FROM comments WHERE CASE WHEN json_valid(comment_json)
+             THEN json_extract(comment_json, '$.localKey') END = ?1",
+        )?
+        .query_map([local_key], |row| {
+            Ok(crate::app::review::decode_stored_comment(row.get_ref(0)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(drafts.into_iter().flatten().next())
+}
+
 struct ReviewedPushOps<'a> {
     inner: Box<dyn ReviewProviderPushOps + 'a>,
     context: &'a RemoteReviewContext,
@@ -256,14 +273,7 @@ impl ReviewedPushOps<'_> {
             path.with_file_name("review.db"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let saved: Option<String> = review_db.query_row(
-            "SELECT comment_json FROM comments WHERE json_extract(comment_json, '$.localKey') = ?1",
-            [&comment.local_key],
-            |row| row.get(0),
-        ).optional()?;
-        let saved: ReviewComment = saved
-            .map(|saved| serde_json::from_str(&saved))
-            .transpose()?
+        let saved = saved_draft(&review_db, &comment.local_key)?
             .ok_or_else(|| anyhow!("Draft identity was not saved. Check review storage and save the draft before pushing."))?;
         if saved.deleted
             || saved.body != comment.body
@@ -418,6 +428,7 @@ pub(crate) fn run_cli(
     args: &crate::Args,
 ) -> Result<()> {
     let mut app = crate::review_app_for_target(config, args, Some(url), true)?;
+    crate::print_review_notices(&mut app);
     let context = RemoteReviewContext::from_app(&app)?;
     context.recover_receipts(&mut app)?;
     let worker = spawn(action, context, app.review_comments_for_sync());

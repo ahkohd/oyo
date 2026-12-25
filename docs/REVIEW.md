@@ -14,6 +14,8 @@ Oyo saves local review state in one SQLite database per workspace:
 
 Remote reviews use a canonical target identity instead of a local workspace. See [remote diffs](./REMOTE_DIFFS.md) for supported URLs, authentication and storage behaviour.
 
+If Oyo cannot read a saved comment, for example because a newer version wrote it, it shows how many it could not read and leaves them unchanged. The rest of the review works as normal. `oy review abandon` still deletes them.
+
 Use `--json` when a script needs stable output.
 
 ## Choose where Oyo saves the database

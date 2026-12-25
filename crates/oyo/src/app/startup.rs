@@ -11,6 +11,7 @@ impl App {
             app.reviewed_files = self.reviewed_files;
             app.review_session_baseline = self.review_session_baseline;
             app.review_editor = self.review_editor;
+            app.active_review_comment_id = self.active_review_comment_id;
             app.review_dir_path = self.review_dir_path;
             app.review_db_path = self.review_db_path;
             app.review_db_stamp = self.review_db_stamp;
@@ -27,6 +28,8 @@ impl App {
             app.review_author = self.review_author;
             app.review_session_created_at = self.review_session_created_at;
             app.review_next_comment_id = self.review_next_comment_id;
+            app.review_unreadable_ids = self.review_unreadable_ids;
+            app.review_unreadable_notice = self.review_unreadable_notice;
             app.review_mention_picker = self.review_mention_picker;
             app.remote_stream = self.remote_stream;
             app.remote_validation = self.remote_validation;
