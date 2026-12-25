@@ -3953,7 +3953,24 @@ fn combine_review_targets(targets: &[Option<&str>]) -> Result<Option<String>> {
     }
 }
 
+/// Prints to stderr, so that JSON on stdout keeps its shape.
+fn print_review_notices(app: &mut App) {
+    for notice in app.take_review_notices() {
+        eprintln!("Warning: {notice}");
+    }
+}
+
 fn review_app_for_comment_target(
+    config: &config::Config,
+    args: &Args,
+    target: Option<&str>,
+) -> Result<App> {
+    let mut app = find_review_app_for_comment_target(config, args, target)?;
+    print_review_notices(&mut app);
+    Ok(app)
+}
+
+fn find_review_app_for_comment_target(
     config: &config::Config,
     args: &Args,
     target: Option<&str>,
@@ -6433,6 +6450,7 @@ fn handle_review_pull_command(
     let (_target, _remote, pr, revision) =
         resolve_sync_target(config, args, items, target, pr_number)?;
     let mut app = review_app_for_pr(config, args, &revision, &pr, true)?;
+    print_review_notices(&mut app);
     let user = provider_whoami(&pr)?;
     let stats = pull_provider_comments_into_app(&mut app, &pr, &user)?;
     if json {
@@ -6487,6 +6505,7 @@ fn handle_review_push_command(
     let (_target, _remote, pr, revision) =
         resolve_sync_target(config, args, items, target, pr_number)?;
     let mut app = review_app_for_pr(config, args, &revision, &pr, false)?;
+    print_review_notices(&mut app);
     let user = provider_whoami(&pr)?;
     let stats = push_app_comments_to_provider(&mut app, &pr, &user)?;
     if json {
@@ -6988,6 +7007,7 @@ fn handle_review_comment_command(
                 combine_review_targets(&[outer_target, target.as_deref(), revision.as_deref()])?;
             let target = resolve_review_target(config, args, explicit.as_deref())?;
             let mut app = review_app_for_target(config, args, target.as_deref(), true)?;
+            print_review_notices(&mut app);
             if let Some(author) = review_author_from_cli(
                 author_name.as_deref(),
                 author_email.as_deref(),
@@ -7179,6 +7199,7 @@ fn handle_review_comment_command(
                     .with_context(|| format!("Failed to read comments file: {input}"))?;
             }
             let mut app = review_app_for_target(config, args, target.as_deref(), true)?;
+            print_review_notices(&mut app);
             let ids = app
                 .apply_review_comments_from_cli(&data)
                 .map_err(|error| anyhow!(error))?;
@@ -7394,6 +7415,7 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
             let target = resolve_review_target(config, args, explicit.as_deref())?;
             let mut app = review_app_for_target(config, args, target.as_deref(), false)?;
             load_jj_revset_snapshots_for_read(&mut app, config, args, target.as_deref())?;
+            print_review_notices(&mut app);
             let filter = ReviewCommentFilter {
                 unresolved: *unresolved,
                 outdated: review_outdated_filter(*outdated, *no_outdated),
@@ -7437,6 +7459,7 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
             let target = resolve_review_target(config, args, explicit.as_deref())?;
             let mut app = review_app_for_target(config, args, target.as_deref(), false)?;
             load_jj_revset_snapshots_for_read(&mut app, config, args, target.as_deref())?;
+            print_review_notices(&mut app);
             export_review(&app, *format, output.as_deref())
         }
         Some(ReviewCommand::Pull {
@@ -7462,7 +7485,8 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
         }) => {
             let explicit = combine_review_targets(&[revision.as_deref(), target.as_deref()])?;
             let target = resolve_review_target(config, args, explicit.as_deref())?;
-            let app = review_app_for_target(config, args, target.as_deref(), false)?;
+            let mut app = review_app_for_target(config, args, target.as_deref(), false)?;
+            print_review_notices(&mut app);
             let result = app
                 .gc_review_tombstones(*all, *grace, *prune_now, *dry_run)
                 .map_err(anyhow::Error::msg)?;

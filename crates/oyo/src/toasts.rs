@@ -41,6 +41,7 @@ pub(crate) enum ToastEvent {
     SettingsReverted,
     SelectionActionStarted(String),
     SelectionActionFailed(String),
+    ReviewNotice(String),
 }
 
 impl ToastEvent {
@@ -93,16 +94,17 @@ impl ToastEvent {
             Self::SelectionActionFailed(message) if message.trim().is_empty() => {
                 "Selection action failed".to_string()
             }
-            Self::SelectionActionFailed(message) => message.clone(),
+            Self::SelectionActionFailed(message) | Self::ReviewNotice(message) => message.clone(),
         }
     }
 
     fn toast_type(&self) -> ToastType {
         match self {
             Self::CopyFailed | Self::SelectionActionFailed(_) => ToastType::Error,
-            Self::CommentDeleted | Self::CommentsCleared | Self::IncrementalReviewUnavailable => {
-                ToastType::Warning
-            }
+            Self::CommentDeleted
+            | Self::CommentsCleared
+            | Self::IncrementalReviewUnavailable
+            | Self::ReviewNotice(_) => ToastType::Warning,
             Self::CopiedSelection
             | Self::CopiedLine
             | Self::CopiedHunk

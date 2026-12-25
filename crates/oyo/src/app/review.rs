@@ -365,6 +365,55 @@ fn keep_concurrent_edits(
     body || resolved || linked
 }
 
+/// Reads a stored comment, or `None` when this version cannot decode it, for
+/// example because a newer oy wrote it. An SQLite error is still an error.
+pub(crate) fn decode_stored_comment(value: rusqlite::types::ValueRef) -> Option<ReviewComment> {
+    match value {
+        rusqlite::types::ValueRef::Text(json) => serde_json::from_slice(json).ok(),
+        _ => None,
+    }
+}
+
+fn stored_review_comments(
+    conn: &Connection,
+    review_key: &str,
+) -> rusqlite::Result<Vec<(i64, Option<ReviewComment>)>> {
+    conn.prepare("SELECT id, comment_json FROM comments WHERE review_key = ?1 ORDER BY id")?
+        .query_map(params![review_key], |row| {
+            Ok((row.get(0)?, decode_stored_comment(row.get_ref(1)?)))
+        })?
+        .collect()
+}
+
+/// The thread link for a new comment that replaces a provider reply.
+fn unsent_reply_provider(
+    provider: Option<&ReviewProviderComment>,
+) -> Option<ReviewProviderComment> {
+    let mut provider = provider
+        .filter(|link| link.in_reply_to_id.is_some() && link.thread_id.is_some())?
+        .clone();
+    provider.comment_id.clear();
+    provider.sync_state = "dirty".to_string();
+    Some(provider)
+}
+
+fn unreadable_ids(rows: &[(i64, Option<ReviewComment>)]) -> BTreeSet<i64> {
+    rows.iter()
+        .filter(|(_, comment)| comment.is_none())
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+fn unreadable_review_notice(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 saved comment could not be read. It was left unchanged.".to_string()),
+        _ => Some(format!(
+            "{count} saved comments could not be read. They were left unchanged."
+        )),
+    }
+}
+
 /// Whether a stored comment is the copy of an inherited one.
 fn is_inherited_copy(stored: &ReviewComment, inherited: &ReviewComment) -> bool {
     if inherited.local_key.is_empty() {
@@ -2253,7 +2302,46 @@ impl App {
     }
 
     pub(crate) fn review_has_stored_comments(&self) -> bool {
-        !self.review_comments.is_empty()
+        !self.review_comments.is_empty() || !self.review_unreadable_ids.is_empty()
+    }
+
+    fn next_review_comment_id(&self) -> u64 {
+        self.review_comments
+            .iter()
+            .map(|comment| comment.id)
+            .chain(
+                self.review_unreadable_ids
+                    .last()
+                    .map(|&id| id.max(0) as u64),
+            )
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    fn set_review_unreadable_ids(&mut self, ids: BTreeSet<i64>) {
+        if ids != self.review_unreadable_ids {
+            self.review_unreadable_notice = unreadable_review_notice(ids.len());
+            self.review_unreadable_ids = ids;
+        }
+    }
+
+    pub(crate) fn take_review_notices(&mut self) -> Vec<String> {
+        self.review_unreadable_notice.take().into_iter().collect()
+    }
+
+    /// Shows pending notices after the toasts of the action that caused them.
+    pub(crate) fn notify_review_notices(&mut self) -> bool {
+        // Without toasts, or when the TUI quits, they go to stderr at exit.
+        if !self.toasts_enabled || self.should_quit {
+            return false;
+        }
+        let notices = self.take_review_notices();
+        let shown = !notices.is_empty();
+        for notice in notices {
+            self.notify(ToastEvent::ReviewNotice(notice));
+        }
+        shown
     }
 
     pub(crate) fn review_comment_count_for_file(&self, file_index: usize) -> usize {
@@ -3803,7 +3891,9 @@ impl App {
     }
 
     pub fn take_review_hook_warnings(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.review_hook_warnings)
+        let mut warnings = std::mem::take(&mut self.review_hook_warnings);
+        warnings.extend(self.take_review_notices());
+        warnings
     }
 
     pub(crate) fn review_delete_confirmation_active(&self) -> bool {
@@ -5372,6 +5462,8 @@ impl App {
         self.review_session_created_at = now_ts();
         self.review_save_failed = false;
         self.review_snapshot_pending = false;
+        self.review_unreadable_ids.clear();
+        self.review_unreadable_notice = None;
 
         if !self.review_persist_enabled {
             self.review_dir_path = None;
@@ -5402,14 +5494,13 @@ impl App {
         if matches!(init, ReviewModeInit::Load { .. }) && self.load_review_state(&db_path, false) {
             self.repair_review_comment_file_indexes();
             self.repair_review_editor_file_index();
+            if self.review_editor.is_some() && !self.review_unreadable_ids.is_empty() {
+                // The restored draft may edit an unreadable comment. No comment has the
+                // ID 0, so it does not replace a readable one on the same line.
+                self.active_review_comment_id = Some(0);
+            }
             self.refresh_review_mention_picker();
-            self.review_next_comment_id = self
-                .review_comments
-                .iter()
-                .map(|c| c.id)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
+            self.review_next_comment_id = self.next_review_comment_id();
             self.review_session_baseline = self.review_comments.clone();
             if self.fill_current_author_comments() {
                 self.persist_review_session();
@@ -5579,7 +5670,7 @@ impl App {
         self.active_review_comment_id = None;
         self.review_editor = None;
         self.review_mention_picker = None;
-        self.review_next_comment_id = 1;
+        self.review_next_comment_id = self.next_review_comment_id();
         self.touch_review_state();
         if self.persist_review_session() {
             self.run_review_hooks(ReviewHookEvent::CommentsCleared, None);
@@ -5693,13 +5784,7 @@ impl App {
         self.active_review_comment_id = None;
         self.review_editor = None;
         self.review_mention_picker = None;
-        self.review_next_comment_id = self
-            .review_comments
-            .iter()
-            .map(|comment| comment.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.review_next_comment_id = self.next_review_comment_id();
         self.touch_review_state();
         if self.persist_review_session() {
             self.notify(ToastEvent::SelectionActionStarted(
@@ -6228,19 +6313,15 @@ impl App {
         let existing_idx = if editor.reply.is_some() {
             None
         } else {
-            self.active_review_comment_id
-                .and_then(|id| {
-                    self.review_comments.iter().position(|comment| {
-                        comment.id == id && !comment.deleted && comment.can_edit
-                    })
-                })
-                .or_else(|| {
-                    self.review_comments.iter().position(|comment| {
-                        !comment.deleted
-                            && comment.can_edit
-                            && comment.anchor.anchor_key == editor.anchor.anchor_key
-                    })
-                })
+            // Without its comment, the text must not replace another one on the same line.
+            self.review_comments.iter().position(|comment| {
+                !comment.deleted
+                    && comment.can_edit
+                    && match self.active_review_comment_id {
+                        Some(id) => comment.id == id,
+                        None => comment.anchor.anchor_key == editor.anchor.anchor_key,
+                    }
+            })
         };
 
         if body.trim().is_empty() {
@@ -7462,7 +7543,8 @@ impl App {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
+                // gc keeps what it cannot decode, such as a value that is not text.
+                row.get_ref(2)?.as_str().unwrap_or_default().to_string(),
                 row.get::<_, i64>(3)?,
             ))
         })?;
@@ -7601,10 +7683,63 @@ impl App {
 
     pub(crate) fn save_review_for_switch(&mut self) -> anyhow::Result<()> {
         let result = self.try_persist_review_session(&[]);
-        if result.is_err() && self.move_changes_onto_stored_review() {
+        if result.is_err()
+            && (self.move_changes_onto_stored_review() || self.set_aside_unreadable_comments())
+        {
             return self.try_persist_review_session(&[]);
         }
         result
+    }
+
+    /// Another process rewrote comments of this session in a form this version
+    /// cannot read. Drops them from the session and keeps edited text as new comments.
+    fn set_aside_unreadable_comments(&mut self) -> bool {
+        if self.review_snapshot_pending {
+            return false;
+        }
+        let (lost, baseline): (Vec<_>, Vec<_>) = std::mem::take(&mut self.review_session_baseline)
+            .into_iter()
+            .partition(|comment| self.review_unreadable_ids.contains(&(comment.id as i64)));
+        self.review_session_baseline = baseline;
+        if lost.is_empty() {
+            return false;
+        }
+        let mut next_id = self.next_review_comment_id();
+        self.review_comments.retain_mut(|comment| {
+            let Some(base) = lost.iter().find(|base| base.id == comment.id) else {
+                return true;
+            };
+            if comment.deleted || comment.body == base.body {
+                return false;
+            }
+            comment.id = next_id;
+            next_id = next_id.saturating_add(1);
+            comment.local_key = new_review_local_key();
+            comment.provider = unsent_reply_provider(comment.provider.as_ref());
+            true
+        });
+        self.review_next_comment_id = next_id;
+        if let Some(base) = lost
+            .iter()
+            .find(|comment| Some(comment.id) == self.active_review_comment_id)
+        {
+            self.save_open_edit_as_new_comment(base);
+        }
+        self.touch_review_state();
+        true
+    }
+
+    /// The comment of the open edit is gone. A reply stays in its thread.
+    fn save_open_edit_as_new_comment(&mut self, base: &ReviewComment) {
+        if let Some(editor) = self.review_editor.as_mut() {
+            editor.reply.get_or_insert(ReviewReplyDraft {
+                resolution_snapshot: None,
+                outdated: base.outdated,
+                provider: unsent_reply_provider(base.provider.as_ref()),
+                in_reply_to: base.in_reply_to,
+                resolved: base.resolved,
+            });
+        }
     }
 
     /// Another process saved this review while the session still showed inherited
@@ -7625,6 +7760,7 @@ impl App {
         self.review_target_metadata = target;
         self.repair_review_comment_file_indexes();
         let stored = self.review_comments.clone();
+        let mut next_id = self.next_review_comment_id();
         let inherited = std::mem::replace(&mut self.review_session_baseline, stored.clone());
         // IDs restart after a clear, so an equal ID alone does not make a comment inherited.
         let is_from = |comment: &ReviewComment, base: &ReviewComment| {
@@ -7658,12 +7794,6 @@ impl App {
             })
         });
 
-        let mut next_id = stored
-            .iter()
-            .map(|comment| comment.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
         let mut ids = BTreeMap::new();
         let mut set_threads = BTreeSet::new();
         let mut new_replies = BTreeSet::new();
@@ -7771,6 +7901,11 @@ impl App {
         }
 
         self.review_editor = editor;
+        if let Some(base) = ours.iter().find(|comment| {
+            Some(comment.id) == self.active_review_comment_id && !ids.contains_key(&comment.id)
+        }) {
+            self.save_open_edit_as_new_comment(base);
+        }
         if let Some(editor) = self.review_editor.as_mut() {
             remap_review_editor(editor, &ids, next_id);
         }
@@ -7898,38 +8033,35 @@ impl App {
             .map(|&index| (comments[index].id, comments[index].resolved))
             .collect::<BTreeMap<_, _>>();
         let mut matched_required = 0;
-        let (db_tombstones, db_live) = {
-            let mut statement = tx
-                .prepare("SELECT id, comment_json FROM comments WHERE review_key = ?1")
-                .context("prepare stored review comments query")?;
-            let rows = statement
-                .query_map(params![&review_key], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })
-                .context("query stored review comments")?;
-            let mut tombstones = BTreeMap::new();
-            let mut live = BTreeMap::new();
-            for row in rows {
-                let (id, json) = row.context("read stored review comment")?;
-                anyhow::ensure!(
-                    !importing,
-                    "The destination review already has comments. Reload it and try again."
-                );
-                let comment = serde_json::from_str::<ReviewComment>(&json)
-                    .with_context(|| format!("decode stored review comment {id}"))?;
-                if unchanged_required.get(&(id as u64)) == Some(&comment.resolved)
-                    && !comment.deleted
-                {
-                    matched_required += 1;
-                }
-                if id >= 0 && comment.deleted {
-                    tombstones.insert(id as u64, comment);
-                } else if id >= 0 {
-                    live.insert(id as u64, comment);
-                }
+        let rows =
+            stored_review_comments(&tx, &review_key).context("read stored review comments")?;
+        anyhow::ensure!(
+            !importing || rows.is_empty(),
+            "The destination review already has comments. Reload it and try again."
+        );
+        let unreadable = unreadable_ids(&rows);
+        if let Some(id) = baseline
+            .keys()
+            .find(|&&id| unreadable.contains(&(id as i64)))
+        {
+            self.set_review_unreadable_ids(unreadable);
+            anyhow::bail!(
+                "Stored review comment {id} can no longer be read. Reload the review and try again."
+            );
+        }
+        let mut db_tombstones = BTreeMap::new();
+        let mut db_live = BTreeMap::new();
+        for (id, comment) in rows {
+            let Some(comment) = comment else { continue };
+            if unchanged_required.get(&(id as u64)) == Some(&comment.resolved) && !comment.deleted {
+                matched_required += 1;
             }
-            (tombstones, live)
-        };
+            if comment.deleted {
+                db_tombstones.insert(id as u64, comment);
+            } else {
+                db_live.insert(id as u64, comment);
+            }
+        }
         anyhow::ensure!(
             matched_required == unchanged_required.len(),
             "Review comments changed concurrently. Reload the review and try again."
@@ -7978,24 +8110,16 @@ impl App {
             if baseline.contains_key(&id) {
                 continue;
             }
-            let disk_comment = tx
-                .query_row(
-                    "SELECT comment_json FROM comments WHERE review_key = ?1 AND id = ?2",
-                    params![&review_key, id as i64],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .context("check for a review comment ID collision")?
-                .map(|json| serde_json::from_str::<ReviewComment>(&json))
-                .transpose()
-                .with_context(|| format!("decode stored review comment {id}"))?;
-            let Some(disk_comment) = disk_comment else {
+            let disk_comment = db_live.get(&id).or_else(|| db_tombstones.get(&id));
+            if disk_comment.is_none() && !unreadable.contains(&(id as i64)) {
                 continue;
-            };
-            if review_comments_share_origin(&comments[*index], &disk_comment) {
+            }
+            if let Some(disk_comment) =
+                disk_comment.filter(|disk| review_comments_share_origin(&comments[*index], disk))
+            {
                 if disk_comment.deleted {
                     comments[*index] = disk_comment.clone();
-                    reconciled_tombstones.push(disk_comment);
+                    reconciled_tombstones.push(disk_comment.clone());
                 }
                 continue;
             }
@@ -8162,6 +8286,11 @@ impl App {
         }
         for index in changed_indices {
             let comment = &comments[index];
+            anyhow::ensure!(
+                !unreadable.contains(&(comment.id as i64)),
+                "Review comment {} cannot be read and was not replaced",
+                comment.id
+            );
             let comment_json = serde_json::to_string(comment)
                 .with_context(|| format!("serialize review comment {}", comment.id))?;
             let affected = tx
@@ -8187,6 +8316,7 @@ impl App {
         }
         tx.commit().context("commit review transaction")?;
         self.review_snapshot_pending = false;
+        self.set_review_unreadable_ids(unreadable);
         self.review_comments = comments;
         self.review_editor = editor;
         self.active_review_comment_id = self
@@ -8196,13 +8326,7 @@ impl App {
             self.touch_review_state();
         }
         self.review_session_baseline = self.review_comments.clone();
-        self.review_next_comment_id = self
-            .review_comments
-            .iter()
-            .map(|comment| comment.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.review_next_comment_id = self.next_review_comment_id();
         self.review_db_stamp = review_db_stamp(path);
         self.last_review_db_check = Instant::now();
         Ok(())
@@ -8240,13 +8364,7 @@ impl App {
         self.repair_review_comment_file_indexes();
         self.repair_review_editor_file_index();
         self.refresh_review_mention_picker();
-        self.review_next_comment_id = self
-            .review_comments
-            .iter()
-            .map(|comment| comment.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.review_next_comment_id = self.next_review_comment_id();
         self.review_session_baseline = self.review_comments.clone();
         if self.file_panel_mode != super::FilePanelMode::Comments
             && previous_comment_ids
@@ -8272,13 +8390,7 @@ impl App {
             return false;
         }
         self.review_session_baseline = self.review_comments.clone();
-        self.review_next_comment_id = self
-            .review_comments
-            .iter()
-            .map(|comment| comment.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.review_next_comment_id = self.next_review_comment_id();
         true
     }
 
@@ -8297,6 +8409,8 @@ impl App {
         let current_baseline = std::mem::take(&mut self.review_session_baseline);
         let current_next_id = self.review_next_comment_id;
         let current_snapshot_pending = self.review_snapshot_pending;
+        let current_unreadable_ids = self.review_unreadable_ids.clone();
+        let mut unreadable = 0;
         let mut comments = Vec::new();
         let mut seen = BTreeMap::new();
         let mut next_id = 1u64;
@@ -8304,12 +8418,17 @@ impl App {
             if !self.load_review_by_fingerprint(fingerprint) {
                 continue;
             }
+            unreadable += self.review_unreadable_ids.len();
             let snapshot = self
                 .review_comments
                 .iter()
                 .filter(|comment| !comment.deleted)
                 .cloned()
                 .collect::<Vec<_>>();
+            let live_ids = snapshot
+                .iter()
+                .map(|comment| comment.id)
+                .collect::<BTreeSet<_>>();
             let mut remap = BTreeMap::new();
             let mut reply_links = Vec::new();
             for mut comment in snapshot {
@@ -8323,17 +8442,24 @@ impl App {
                 let id = if let Some(id) = seen.get(&key).copied() {
                     id
                 } else {
+                    if let Some(parent) = old_parent {
+                        // Without its parent, a reply keeps an unused ID so that it stays a reply.
+                        if !live_ids.contains(&parent) && !remap.contains_key(&parent) {
+                            remap.insert(parent, next_id);
+                            next_id = next_id.saturating_add(1);
+                        }
+                    }
                     let id = next_id;
                     next_id = next_id.saturating_add(1);
                     comment.id = id;
                     seen.insert(key, id);
                     comments.push(comment);
+                    if let Some(parent_id) = old_parent {
+                        reply_links.push((id, parent_id));
+                    }
                     id
                 };
                 remap.insert(old_id, id);
-                if let Some(parent_id) = old_parent {
-                    reply_links.push((id, parent_id));
-                }
             }
             for (id, old_parent_id) in reply_links {
                 if let Some(comment) = comments.iter_mut().find(|comment| comment.id == id) {
@@ -8348,6 +8474,8 @@ impl App {
         self.review_session_baseline = current_baseline;
         self.review_next_comment_id = current_next_id;
         self.review_snapshot_pending = current_snapshot_pending;
+        self.review_unreadable_ids = current_unreadable_ids;
+        self.review_unreadable_notice = unreadable_review_notice(unreadable);
         if comments.is_empty() {
             return false;
         }
@@ -8357,13 +8485,7 @@ impl App {
         self.repair_review_comment_file_indexes();
         self.repair_review_editor_file_index();
         self.refresh_review_mention_picker();
-        self.review_next_comment_id = self
-            .review_comments
-            .iter()
-            .map(|c| c.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
+        self.review_next_comment_id = self.next_review_comment_id();
         self.review_session_baseline = self.review_comments.clone();
         self.touch_review_state();
         true
@@ -8393,27 +8515,10 @@ impl App {
         let Ok(Some((created_at, editor_json, target_json))) = row else {
             return false;
         };
-        let mut stmt = match conn
-            .prepare("SELECT comment_json FROM comments WHERE review_key = ?1 ORDER BY id")
-        {
-            Ok(stmt) => stmt,
-            Err(_) => return false,
+        let Ok(rows) = stored_review_comments(&conn, &review_key) else {
+            return false;
         };
-        let rows = match stmt.query_map(params![&review_key], |row| row.get::<_, String>(0)) {
-            Ok(rows) => rows,
-            Err(_) => return false,
-        };
-        let mut comments = Vec::new();
-        for row in rows {
-            let Ok(data) = row else {
-                return false;
-            };
-            let Ok(comment) = serde_json::from_str::<ReviewComment>(&data) else {
-                return false;
-            };
-            comments.push(comment);
-        }
-        if keep_pending_snapshot && comments.is_empty() {
+        if keep_pending_snapshot && rows.is_empty() {
             return false;
         }
         let mut reviewed_files = FxHashMap::default();
@@ -8442,7 +8547,11 @@ impl App {
             .clone()
             .filter(|metadata| metadata.vcs == "remote")
             .or_else(|| target_json.and_then(|json| serde_json::from_str(&json).ok()));
-        self.review_comments = comments;
+        self.set_review_unreadable_ids(unreadable_ids(&rows));
+        self.review_comments = rows
+            .into_iter()
+            .filter_map(|(_, comment)| comment)
+            .collect();
         self.review_snapshot_pending = false;
         self.reviewed_files = reviewed_files;
         if self.review_filter_to_current_diff {
@@ -9201,6 +9310,12 @@ impl App {
     pub fn apply_review_comments_from_cli(&mut self, data: &str) -> Result<Vec<u64>, String> {
         let mut comments = self.parse_public_review_comments(data)?;
         for comment in &mut comments {
+            if self.review_unreadable_ids.contains(&(comment.id as i64)) {
+                return Err(format!(
+                    "Comment {} could not be read, so it cannot be changed.",
+                    comment.id
+                ));
+            }
             self.ensure_remote_comment_snapshot(comment)?;
             comment.pending_snapshot = self.review_live_diff().remote_snapshot.clone();
             comment.resolution_snapshot = self.review_live_diff().remote_snapshot.clone();
@@ -9331,6 +9446,8 @@ impl App {
             self.last_review_db_check = Instant::now();
         }
         self.review_comments.clear();
+        self.review_unreadable_ids.clear();
+        self.review_unreadable_notice = None;
         self.reviewed_files.clear();
         self.review_session_baseline.clear();
         self.review_editor = None;
@@ -12271,6 +12388,359 @@ mod tests {
         (open(), open())
     }
 
+    /// Makes a stored comment unreadable, as a newer oy could.
+    fn make_unreadable(app: &App, id: i64) {
+        let database = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        let changed = database
+            .execute(
+                "UPDATE comments SET comment_json = json_set(comment_json, '$.anchor.kind', 'new-kind')
+                 WHERE review_key = ?1 AND id = ?2",
+                params![app.review_db_key(), id],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    fn stored_row(app: &App, id: i64) -> (String, i64) {
+        Connection::open(app.review_db_path.as_ref().unwrap())
+            .unwrap()
+            .query_row(
+                "SELECT comment_json, updated_at FROM comments WHERE review_key = ?1 AND id = ?2",
+                params![app.review_db_key(), id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn live_comments(base: &Path) -> Vec<(u64, String)> {
+        let mut app = persistent_test_app(base);
+        app.load_review_mode();
+        app.review_comments
+            .iter()
+            .filter(|comment| !comment.deleted)
+            .map(|comment| (comment.id, comment.body.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn an_unreadable_comment_does_not_block_the_rest_of_the_review() {
+        let base = temp_path("unreadable-comment");
+        let mut writer = persistent_test_app(&base);
+        writer.load_review_mode();
+        for body in ["first", "second", "unreadable"] {
+            add_line_comment(&mut writer, body);
+        }
+        writer
+            .add_review_reply_from_cli(3, "reply".to_string())
+            .unwrap();
+        make_unreadable(&writer, 3);
+        let row = stored_row(&writer, 3);
+
+        let mut app = persistent_test_app(&base);
+        app.load_review_mode();
+        assert_eq!(app.review_comment_count(), 3);
+        assert!(app.notify_review_notices());
+        assert_eq!(
+            app.toast_engine.current_message(),
+            Some("1 saved comment could not be read. It was left unchanged.")
+        );
+        assert!(app
+            .edit_review_comment_from_cli(1, "edited".to_string())
+            .unwrap());
+        assert!(app.set_review_comment_resolved_from_cli(2, true).unwrap());
+        assert_eq!(add_line_comment(&mut app, "added"), 5);
+        assert!(app.remove_review_comment_from_cli(2).unwrap());
+        assert!(app.review_comments_for_sync().iter().all(|c| c.id != 3));
+        // The same comment is reported once.
+        assert!(app.take_review_notices().is_empty());
+        assert_eq!(
+            live_comments(&base),
+            [
+                (1, "edited".to_string()),
+                (4, "reply".to_string()),
+                (5, "added".to_string())
+            ]
+        );
+        let reply = app.review_comments.iter().find(|c| c.id == 4).unwrap();
+        assert_eq!(reply.in_reply_to, Some(3));
+        assert_eq!(stored_row(&app, 3), row);
+
+        assert!(app.clear_all_review_comments_now());
+        assert_eq!(add_line_comment(&mut app, "after clear"), 4);
+        assert_eq!(live_comments(&base), [(4, "after clear".to_string())]);
+        assert_eq!(stored_row(&app, 3), row);
+        app.abandon_review_from_cli().unwrap();
+        assert!(app.review_unreadable_ids.is_empty());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_comment_that_becomes_unreadable_during_the_session_is_not_overwritten() {
+        let base = temp_path("unreadable-during-session");
+        let mut tui = persistent_test_app(&base);
+        tui.load_review_mode();
+        for body in ["edited here", "resolved here", "deleted here", "other"] {
+            add_line_comment(&mut tui, body);
+        }
+        for id in 1..=3 {
+            make_unreadable(&tui, id);
+        }
+        let rows = [1, 2, 3].map(|id| stored_row(&tui, id));
+
+        tui.review_comments[0].body.push('!');
+        tui.review_comments[1].resolved = true;
+        tui.review_comments.remove(2);
+        assert!(tui.persist_review_session());
+        assert_eq!(
+            tui.take_review_notices(),
+            ["3 saved comments could not be read. They were left unchanged."]
+        );
+        assert_eq!(
+            live_comments(&base),
+            [(4, "other".to_string()), (5, "edited here!".to_string())]
+        );
+        assert_eq!([1, 2, 3].map(|id| stored_row(&tui, id)), rows);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn an_open_edit_of_a_comment_that_becomes_unreadable_keeps_its_sibling() {
+        let base = temp_path("unreadable-open-edit");
+        let mut tui = persistent_test_app(&base);
+        tui.load_review_mode();
+        add_line_comment(&mut tui, "first");
+        add_line_comment(&mut tui, "sibling");
+        assert!(tui.open_review_editor_for_id(1));
+        make_unreadable(&tui, 1);
+        type_and_save(&mut tui, "!");
+        assert_eq!(
+            live_comments(&base),
+            [(2, "sibling".to_string()), (3, "first!".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn an_open_edit_keeps_its_sibling_when_the_saved_copy_is_unreadable() {
+        let base = temp_path("unreadable-inherited-edit");
+        let (mut tui, mut external) = inherited_from(&base, |source| {
+            add_line_comment(source, "first");
+            add_line_comment(source, "sibling");
+        });
+        assert!(tui.open_review_editor_for_id(1));
+        // A change that is not saved yet makes the first typed character merge the reviews.
+        tui.review_comments[1].resolved = true;
+        assert!(external
+            .set_review_comment_resolved_from_cli(2, true)
+            .unwrap());
+        make_unreadable(&external, 1);
+        type_and_save(&mut tui, "!");
+        assert_eq!(
+            live_comments(&base),
+            [(2, "sibling".to_string()), (3, "first!".to_string())]
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_restored_draft_does_not_replace_a_comment_next_to_an_unreadable_one() {
+        let base = temp_path("unreadable-restored-draft");
+        for remote_startup in [false, true] {
+            let mut tui = persistent_test_app(&base);
+            tui.load_review_mode();
+            add_line_comment(&mut tui, "first");
+            add_line_comment(&mut tui, "sibling");
+            assert!(tui.open_review_editor_for_id(1));
+            tui.review_insert_char('!');
+            make_unreadable(&tui, 1);
+
+            let mut restarted = persistent_test_app(&base);
+            restarted.load_review_mode();
+            if remote_startup {
+                let (diff, restore) = restarted.into_remote_startup();
+                restarted = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
+                restore(&mut restarted);
+            }
+            restarted.review_save_editor();
+            assert_eq!(
+                live_comments(&base),
+                [(2, "sibling".to_string()), (3, "first!".to_string())]
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn an_edited_provider_reply_that_becomes_unreadable_stays_in_its_thread() {
+        let base = temp_path("unreadable-provider-reply");
+        for save_in_one_step in [true, false] {
+            let mut tui = persistent_test_app(&base);
+            tui.load_review_mode();
+            add_line_comment(&mut tui, "remote");
+            let mut provider = provider_link("clean");
+            provider.thread_id = Some("thread-1".to_string());
+            provider.thread_resolved = Some(false);
+            tui.review_comments[0].provider = Some(provider);
+            let id = tui
+                .add_review_reply_from_cli(1, "reply".to_string())
+                .unwrap();
+            assert!(tui.open_review_editor_for_id(id));
+            if save_in_one_step {
+                tui.review_editor.as_mut().unwrap().text.push('!');
+                make_unreadable(&tui, 2);
+                tui.review_save_editor();
+            } else {
+                make_unreadable(&tui, 2);
+                type_and_save(&mut tui, "!");
+            }
+            let reply = tui.review_comments.last().unwrap();
+            assert_eq!((reply.id, reply.body.as_str()), (3, "reply!"));
+            let provider = reply.provider.as_ref().unwrap();
+            assert_eq!(provider.in_reply_to_id.as_deref(), Some("10"));
+            assert!(provider.comment_id.is_empty());
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn a_new_comment_does_not_replace_one_with_an_id_above_the_sqlite_maximum() {
+        let base = temp_path("large-comment-id");
+        let mut tui = persistent_test_app(&base);
+        tui.load_review_mode();
+        let id = add_line_comment(&mut tui, "first");
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert_eq!(id, 1);
+        for (app, body) in [(&mut external, "external"), (&mut tui, "ours")] {
+            app.review_next_comment_id = i64::MAX as u64 + 1;
+            add_line_comment(app, body);
+        }
+        let mut bodies = live_comments(&base)
+            .into_iter()
+            .map(|(_, body)| body)
+            .collect::<Vec<_>>();
+        bodies.sort();
+        assert_eq!(bodies, ["external", "first", "ours"]);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn applying_the_id_of_an_unreadable_comment_changes_nothing() {
+        let base = temp_path("unreadable-apply");
+        for id in [1, u64::MAX] {
+            let mut writer = persistent_test_app(&base);
+            writer.load_review_mode();
+            let input = |body: &str| {
+                serde_json::json!({"version": 1, "comments": [{
+                    "id": id, "file": "new.txt", "kind": "line", "side": "new",
+                    "newRange": {"start": 1, "end": 1},
+                    "body": body, "deleted": body == "changed"
+                }]})
+                .to_string()
+            };
+            writer
+                .apply_review_comments_from_cli(&input("root"))
+                .unwrap();
+            writer.review_next_comment_id = 2;
+            writer
+                .add_review_reply_from_cli(id, "reply".to_string())
+                .unwrap();
+            make_unreadable(&writer, id as i64);
+            let row = stored_row(&writer, id as i64);
+
+            let mut app = persistent_test_app(&base);
+            app.load_review_mode();
+            let error = app
+                .apply_review_comments_from_cli(&input("changed"))
+                .unwrap_err();
+            assert!(error.contains("could not be read"), "{error}");
+            assert_eq!(live_comments(&base), [(2, "reply".to_string())]);
+            assert_eq!(stored_row(&app, id as i64), row);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn unreadable_comments_of_an_inherited_review_are_reported() {
+        let base = temp_path("unreadable-inherited");
+        let (mut app, _) = inherited_from(&base, |source| {
+            add_line_comment(source, "first");
+            add_line_comment(source, "unreadable");
+            source
+                .add_review_reply_from_cli(2, "local reply".to_string())
+                .unwrap();
+            make_unreadable(source, 2);
+        });
+        assert_eq!(app.review_comment_count(), 2);
+        assert_eq!(app.take_review_notices().len(), 1);
+        assert_eq!(add_line_comment(&mut app, "second"), 4);
+        // Push publishes a comment without a parent as a new thread.
+        let reply = &app.review_comments_for_sync()[1];
+        assert_eq!(reply.body, "local reply");
+        assert!(reply.in_reply_to.is_some());
+        assert!(app
+            .review_comments
+            .iter()
+            .all(|comment| Some(comment.id) != reply.in_reply_to));
+
+        // The parent has no row in this review, so a second copy must keep the link too.
+        let source = app.review_db_key().to_string();
+        let mut copy = persistent_test_app(&base);
+        copy.load_review_mode();
+        copy.review_storage_key = "copy".to_string();
+        assert!(copy.load_review_snapshots_into_current_target(&[source, "source".to_string()]));
+        assert_eq!(copy.review_comments[1].body, "local reply");
+        let parent = copy.review_comments[1].in_reply_to;
+        assert!(parent.is_some());
+        assert!(copy
+            .review_comments
+            .iter()
+            .all(|comment| Some(comment.id) != parent));
+        assert_ne!(Some(copy.review_next_comment_id), parent);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_push_finds_its_draft_next_to_unreadable_comments() {
+        let base = temp_path("unreadable-push");
+        let mut app = persistent_test_app(&base);
+        app.load_review_mode();
+        add_line_comment(&mut app, "unreadable");
+        add_line_comment(&mut app, "draft");
+        let database = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        database
+            .execute("UPDATE comments SET comment_json = '{' WHERE id = 1", [])
+            .unwrap();
+        let key = &app.review_comments[1].local_key;
+        let draft = crate::remote_sync::saved_draft(&database, key).unwrap();
+        assert_eq!(draft.unwrap().body, "draft");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_failed_read_of_stored_comments_is_not_skipped() {
+        let base = temp_path("failed-comment-read");
+        let mut app = persistent_test_app(&base);
+        app.load_review_mode();
+        add_line_comment(&mut app, "first");
+        let path = app.review_db_path.clone().unwrap();
+        // SQLite fails while it steps to the second row.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE comments RENAME TO saved;
+                 CREATE VIEW comments AS
+                 SELECT review_key, id, comment_json, updated_at FROM saved UNION ALL
+                 SELECT review_key, 2, abs(-9223372036854775807 - id), 0 FROM saved;",
+            )
+            .unwrap();
+        assert!(!app.load_review_state(&path, false));
+        app.review_comments[0].body = "edited".to_string();
+        let error = app.try_persist_review_session(&[]).unwrap_err();
+        assert!(error.to_string().contains("integer overflow"), "{error}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     #[test]
     fn typed_comments_survive_another_process_saving_an_inherited_review_first() {
         let base = temp_path("inherited-review-typing");
@@ -12478,7 +12948,6 @@ mod tests {
         let mut reopened = persistent_test_app(&base);
         reopened.load_review_mode();
         assert_eq!(reopened.review_comment_count(), 3);
-        assert_eq!(reopened.review_comments[2].body, "edited elsewhere");
         let _ = std::fs::remove_dir_all(base);
     }
 

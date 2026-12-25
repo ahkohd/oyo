@@ -278,3 +278,72 @@ fn first_mutation_of_a_fallback_review_preserves_sibling_comments() {
     review.target = branch_target;
     assert_eq!(review.status(), source);
 }
+
+#[test]
+fn unreadable_comments_are_reported_on_stderr_and_left_unchanged() {
+    let review = Review::new();
+    review.add_line();
+    review.add_line();
+    review.add_line();
+    let before = review.status();
+    let db = Connection::open(before["reviewDb"].as_str().unwrap()).unwrap();
+    db.execute_batch(
+        "UPDATE comments SET comment_json = '{\"version\": 2}' WHERE id = 2;
+         UPDATE comments SET comment_json = x'00ff' WHERE id = 3;",
+    )
+    .unwrap();
+    let rows = || {
+        db.prepare("SELECT id, quote(comment_json), updated_at FROM comments WHERE id IN (2, 3)")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let stored = rows();
+    let new = [
+        "comment",
+        "new",
+        "--file",
+        "file.txt",
+        "--new-line",
+        "1",
+        "--body",
+        "new",
+    ];
+    for (command, changed) in [
+        (&["status"][..], None),
+        (&["comment"], None),
+        (&["comment", "edit", "1", "--body", "edited"], Some(1)),
+        (&["comment", "resolve", "1"], Some(1)),
+        (&["comment", "unresolve", "1"], Some(1)),
+        (&["comment", "reply", "1", "--body", "reply"], Some(4)),
+        (&new, Some(5)),
+        (&["comment", "rm", "5", "--yes"], Some(5)),
+        (&["gc", "--prune-now"], None),
+    ] {
+        let output = review.run(command);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Warning: 2 saved comments could not be read. They were left unchanged.\n",
+            "{command:?}"
+        );
+        let json = serde_json::from_slice::<Value>(&output.stdout).unwrap();
+        if let Some(id) = changed {
+            assert_eq!(json["changedComments"], json!([id]));
+        }
+        assert_eq!(rows(), stored, "{command:?}");
+    }
+    let output = review.run(&["comment", "resolve", "2"]);
+    assert!(!output.status.success(), "{output:?}");
+    assert_eq!(review.status()["comments"][0]["preview"], "edited");
+    assert_eq!(review.json(&["abandon"])["abandoned"], true);
+    assert!(rows().is_empty());
+}
