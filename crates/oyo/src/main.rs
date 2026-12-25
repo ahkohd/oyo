@@ -956,9 +956,13 @@ fn resolve_control_target(
     seq: u64,
     config: &config::Config,
     args: &Args,
+    save_previous: impl FnOnce() -> Result<()>,
 ) -> ControlTargetResolution {
     match build_diff_from_input_mode(&mode, config, args) {
-        Ok(Some(_)) => ControlTargetResolution::Reload(mode, seq),
+        Ok(Some(_)) => match save_previous() {
+            Ok(()) => ControlTargetResolution::Reload(mode, seq),
+            Err(error) => ControlTargetResolution::Failed(error.to_string()),
+        },
         Ok(None) => ControlTargetResolution::NoChanges,
         Err(error) => ControlTargetResolution::Failed(error.to_string()),
     }
@@ -9046,7 +9050,9 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
             }
             if let Some((target, seq)) = poll.target {
                 match input_mode_for_control_target(target, args) {
-                    Ok(mode) => match resolve_control_target(mode, seq, config, args) {
+                    Ok(mode) => match resolve_control_target(mode, seq, config, args, || {
+                        app.save_review_for_switch()
+                    }) {
                         ControlTargetResolution::Reload(mode, seq) => {
                             return Ok(AppExit::Reload(mode, seq));
                         }
@@ -12440,10 +12446,34 @@ mod tests {
             1,
             &config::Config::default(),
             &args,
+            || Ok(()),
         );
         assert!(matches!(
             outcome,
             ControlTargetResolution::Failed(message) if message.contains("Failed to read old file")
+        ));
+    }
+
+    #[test]
+    fn control_target_fails_when_the_current_review_cannot_be_saved() {
+        let args = Args::try_parse_from(["oy"]).unwrap();
+        let old_file = temp_path("control-target-save");
+        std::fs::write(&old_file, "old\n").unwrap();
+        let outcome = resolve_control_target(
+            InputMode::GitExternal {
+                display_path: PathBuf::from("file.txt"),
+                old_file: old_file.clone(),
+                new_file: PathBuf::from("/dev/null"),
+            },
+            1,
+            &config::Config::default(),
+            &args,
+            || anyhow::bail!("save failed"),
+        );
+        let _ = std::fs::remove_file(old_file);
+        assert!(matches!(
+            outcome,
+            ControlTargetResolution::Failed(message) if message == "save failed"
         ));
     }
 
