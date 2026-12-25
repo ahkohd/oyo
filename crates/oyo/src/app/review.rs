@@ -297,6 +297,63 @@ fn review_comments_share_origin(left: &ReviewComment, right: &ReviewComment) -> 
         && left.anchor.side == right.anchor.side
 }
 
+/// Keeps what another process stored in the fields this session did not change.
+fn keep_concurrent_edits(
+    comment: &mut ReviewComment,
+    base: &ReviewComment,
+    stored: &ReviewComment,
+) -> bool {
+    let body = comment.body == base.body && stored.body != base.body && !comment.deleted;
+    let resolved = comment.resolved == base.resolved && stored.resolved != base.resolved;
+    if body {
+        comment.body.clone_from(&stored.body);
+        comment
+            .pending_snapshot
+            .clone_from(&stored.pending_snapshot);
+    }
+    if resolved {
+        comment.resolved = stored.resolved;
+        comment
+            .resolution_snapshot
+            .clone_from(&stored.resolution_snapshot);
+    }
+    if let (Some(provider), Some(stored)) = (comment.provider.as_mut(), stored.provider.as_ref()) {
+        if body {
+            provider.sync_state.clone_from(&stored.sync_state);
+        }
+        if resolved {
+            provider.resolved_dirty = stored.resolved_dirty;
+        }
+    }
+    if let (true, Some(provider), None) = (body, &mut comment.provider, &stored.provider) {
+        // Only the old body was published.
+        provider.sync_state = "dirty".to_string();
+    }
+    let link = |comment: &ReviewComment| {
+        comment
+            .provider
+            .clone()
+            .filter(|provider| !provider.comment_id.is_empty())
+    };
+    let published = link(stored).filter(|_| link(base).is_none() && link(comment).is_none());
+    let linked = published.is_some();
+    if let Some(mut provider) = published {
+        if comment.deleted {
+            provider.sync_state = "deleted".to_string();
+        } else if comment.body != stored.body {
+            provider.sync_state = "dirty".to_string();
+        }
+        provider.resolved_dirty = provider
+            .thread_resolved
+            .is_some_and(|remote| remote != comment.resolved);
+        comment.provider = Some(provider);
+    }
+    if body || resolved {
+        comment.updated_at = comment.updated_at.max(stored.updated_at);
+    }
+    body || resolved || linked
+}
+
 fn review_comment_can_reply(comment: &ReviewComment) -> bool {
     if comment.deleted {
         return false;
@@ -7635,7 +7692,7 @@ impl App {
             .map(|&index| (comments[index].id, comments[index].resolved))
             .collect::<BTreeMap<_, _>>();
         let mut matched_required = 0;
-        let db_tombstones = {
+        let (db_tombstones, db_live) = {
             let mut statement = tx
                 .prepare("SELECT id, comment_json FROM comments WHERE review_key = ?1")
                 .context("prepare stored review comments query")?;
@@ -7645,6 +7702,7 @@ impl App {
                 })
                 .context("query stored review comments")?;
             let mut tombstones = BTreeMap::new();
+            let mut live = BTreeMap::new();
             for row in rows {
                 let (id, json) = row.context("read stored review comment")?;
                 anyhow::ensure!(
@@ -7660,9 +7718,11 @@ impl App {
                 }
                 if id >= 0 && comment.deleted {
                     tombstones.insert(id as u64, comment);
+                } else if id >= 0 {
+                    live.insert(id as u64, comment);
                 }
             }
-            tombstones
+            (tombstones, live)
         };
         anyhow::ensure!(
             matched_required == unchanged_required.len(),
@@ -7682,6 +7742,15 @@ impl App {
             reconciled_tombstones.push(tombstone.clone());
         }
         changed_indices.retain(|index| !reconciled_indices.contains(index));
+        let mut kept_concurrent_edits = false;
+        for &index in &changed_indices {
+            let comment = &mut comments[index];
+            if let (Some(base), Some(stored)) =
+                (baseline.get(&comment.id), db_live.get(&comment.id))
+            {
+                kept_concurrent_edits |= keep_concurrent_edits(comment, base, stored);
+            }
+        }
 
         let db_max_id = tx
             .query_row(
@@ -7902,7 +7971,7 @@ impl App {
         tx.commit().context("commit review transaction")?;
         self.review_snapshot_pending = false;
         self.review_comments = comments;
-        if !reconciled_tombstones.is_empty() {
+        if !reconciled_tombstones.is_empty() || kept_concurrent_edits {
             self.touch_review_state();
         }
         self.review_session_baseline = self.review_comments.clone();
@@ -12837,6 +12906,101 @@ mod tests {
         assert_eq!(reloaded.review_comments.len(), 2);
         assert_eq!(reloaded.review_comments[0].body, "external");
         assert_eq!(reloaded.review_comments[1].body, "pending");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    fn fail_review_saves(app: &App, fail: bool) {
+        let database = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        database
+            .execute_batch(if fail {
+                "CREATE TRIGGER reject_save BEFORE UPDATE ON reviews
+             BEGIN SELECT RAISE(ABORT, 'injected failure'); END;"
+            } else {
+                "DROP TRIGGER reject_save"
+            })
+            .unwrap();
+    }
+
+    fn type_and_save(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.review_insert_char(ch);
+        }
+        app.review_save_editor();
+    }
+
+    #[test]
+    fn retried_resolve_keeps_a_body_edited_by_another_process() {
+        let base = temp_path("retried-resolve");
+        let mut tui = persistent_test_app(&base);
+        tui.enable_review_mode();
+        let id = add_line_comment(&mut tui, "original");
+        let anchor_key = tui.review_comments[0].anchor.anchor_key.clone();
+
+        fail_review_saves(&tui, true);
+        assert!(tui.toggle_review_comment_resolved_by_anchor(anchor_key));
+        assert!(tui.review_save_failed);
+        fail_review_saves(&tui, false);
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert!(external
+            .edit_review_comment_from_cli(id, "edited elsewhere".to_string())
+            .unwrap());
+
+        tui.submit_review_and_quit();
+        assert!(tui.should_quit);
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comments[0].body, "edited elsewhere");
+        assert!(reopened.review_comments[0].resolved);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn publishing_leaves_a_body_edited_meanwhile_to_push() {
+        let base = temp_path("publish-during-edit");
+        let mut publisher = persistent_test_app(&base);
+        publisher.enable_review_mode();
+        add_line_comment(&mut publisher, "original");
+        let submitted = publisher.review_comments[0].clone();
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert!(external
+            .edit_review_comment_from_cli(1, "edited".to_string())
+            .unwrap());
+        assert!(publisher.apply_review_comment_receipt(&submitted, provider_link("clean")));
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comments[0].body, "edited");
+        let provider = reopened.review_comments[0].provider.as_ref().unwrap();
+        assert_eq!(provider.comment_id, "10");
+        assert_eq!(provider.sync_state, "dirty");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn retried_edit_keeps_a_link_published_by_another_process() {
+        let base = temp_path("retried-edit-link");
+        let mut tui = persistent_test_app(&base);
+        tui.enable_review_mode();
+        add_line_comment(&mut tui, "original");
+        fail_review_saves(&tui, true);
+        assert!(tui.open_review_editor_for_id(1));
+        type_and_save(&mut tui, ", edited");
+        assert!(tui.review_save_failed);
+        fail_review_saves(&tui, false);
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        let submitted = external.review_comments[0].clone();
+        assert!(external.apply_review_comment_receipt(&submitted, provider_link("clean")));
+
+        assert!(tui.persist_review_session());
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comments[0].body, "original, edited");
+        let provider = reopened.review_comments[0].provider.as_ref().unwrap();
+        assert_eq!(provider.comment_id, "10");
+        assert_eq!(provider.sync_state, "dirty");
         let _ = std::fs::remove_dir_all(base);
     }
 
