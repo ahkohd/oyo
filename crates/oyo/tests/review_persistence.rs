@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -19,12 +19,10 @@ impl Drop for Review {
 
 impl Review {
     fn new() -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut review = Self {
-            dir: std::env::temp_dir().join(format!("oyo-review-{}-{nonce}", std::process::id())),
+            dir: std::env::temp_dir().join(format!("oyo-review-{}-{number}", std::process::id())),
             target: String::new(),
         };
         fs::create_dir_all(review.dir.join("config/oyo")).unwrap();

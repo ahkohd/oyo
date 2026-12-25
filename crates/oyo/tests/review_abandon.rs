@@ -3,7 +3,7 @@ use serde_json::Value as Json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const TABLES: [&str; 3] = ["comments", "reviewed_files", "reviews"];
 
@@ -11,13 +11,11 @@ struct Repo(PathBuf);
 
 impl Repo {
     fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "oyo-abandon-{}-{}",
             std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(root.join("config/oyo")).unwrap();
         fs::write(root.join("config/oyo/config.toml"), "").unwrap();
