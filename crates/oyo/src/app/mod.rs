@@ -1135,6 +1135,7 @@ pub struct App {
     /// Stored comments of this review that could not be decoded.
     review_unreadable_ids: std::collections::BTreeSet<i64>,
     review_unreadable_notice: Option<String>,
+    review_kept_notice: Option<String>,
     /// Last matched display index for search navigation
     search_last_target: Option<usize>,
     /// Pending scroll to a search target
@@ -1680,6 +1681,7 @@ impl App {
             review_snapshot_pending: false,
             review_unreadable_ids: Default::default(),
             review_unreadable_notice: None,
+            review_kept_notice: None,
             search_last_target: None,
             needs_scroll_to_search: false,
             search_target: None,

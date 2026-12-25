@@ -2327,7 +2327,13 @@ impl App {
     }
 
     pub(crate) fn take_review_notices(&mut self) -> Vec<String> {
-        self.review_unreadable_notice.take().into_iter().collect()
+        [
+            self.review_unreadable_notice.take(),
+            self.review_kept_notice.take(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     /// Shows pending notices after the toasts of the action that caused them.
@@ -7794,6 +7800,24 @@ impl App {
             })
         });
 
+        let kept = inherited
+            .iter()
+            .filter(|base| {
+                !ours
+                    .iter()
+                    .any(|comment| is_from(comment, base) && !comment.deleted)
+                    && stored.iter().any(|row| {
+                        is_inherited_copy(row, base) && !row.deleted && !deletable(row, base)
+                    })
+            })
+            .count();
+        self.review_kept_notice = match kept {
+            0 => None,
+            1 => Some("1 deleted comment was kept because it changed elsewhere.".to_string()),
+            _ => Some(format!(
+                "{kept} deleted comments were kept because they changed elsewhere."
+            )),
+        };
         let mut ids = BTreeMap::new();
         let mut set_threads = BTreeSet::new();
         let mut new_replies = BTreeSet::new();
@@ -12888,6 +12912,24 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_comment_kept_while_quitting_is_reported_at_exit() {
+        let base = temp_path("inherited-review-kept-quit");
+        let (mut tui, mut external) = inherited_review(&base);
+        assert!(external
+            .edit_review_comment_from_cli(1, "edited elsewhere".to_string())
+            .unwrap());
+        tui.review_comments.remove(0);
+        tui.submit_review_and_quit();
+        assert!(tui.should_quit);
+        assert!(!tui.notify_review_notices());
+        assert_eq!(
+            tui.take_review_hook_warnings(),
+            ["1 deleted comment was kept because it changed elsewhere."]
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn a_new_comment_after_a_failed_clear_does_not_replace_an_inherited_one() {
         let base = temp_path("inherited-review-clear");
         let (mut tui, mut external) = inherited_review(&base);
@@ -12948,6 +12990,16 @@ mod tests {
         let mut reopened = persistent_test_app(&base);
         reopened.load_review_mode();
         assert_eq!(reopened.review_comment_count(), 3);
+
+        // The notice follows the toast of the deletion itself.
+        assert_eq!(tui.toast_engine.current_message(), Some("Comment deleted"));
+        assert!(tui.notify_review_notices());
+        assert_eq!(
+            tui.toast_engine.current_message(),
+            Some("3 deleted comments were kept because they changed elsewhere.")
+        );
+        assert_eq!(tui.toast_engine.queue_len(), 2);
+        assert_eq!(reopened.review_comments[2].body, "edited elsewhere");
         let _ = std::fs::remove_dir_all(base);
     }
 
