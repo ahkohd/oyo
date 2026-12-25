@@ -410,6 +410,8 @@ oy review comment unresolve 1
 
 `reopen` is kept as an alias for agents that already use it. Resolve or reopen the parent comment; replies inherit the thread state and cannot be resolved separately.
 
+If Oyo cannot save a change, `comment new`, `reply`, `edit`, `rm`, `resolve`, `unresolve` and `apply` exit with status 1. They print the error to standard error and no JSON to standard output. The saved review stays as it was.
+
 ## Push and pull provider comments
 
 Push and pull sync the local review with the matching pull request or merge request. A review URL can identify that request without a local checkout. Use the URL with `-t` for pull, push and comment commands. See [remote review synchronization](./REMOTE_DIFFS.md#sync-review-discussions) for revision checks and recovery after failed writes.
@@ -679,4 +681,11 @@ Use `--json` for script output:
 ```sh
 oy review abandon --json
 ```
+
+The command exits with status 0 and prints `"ok": true` with one of these values:
+
+- `"abandoned": true` when it deleted a saved review
+- `"abandoned": false` when nothing was saved for the target
+
+If the review storage fails, the command exits with status 1. It prints the error to standard error and no JSON to standard output. The saved review stays complete.
 
