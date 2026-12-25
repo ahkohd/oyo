@@ -42,33 +42,114 @@ pub(crate) fn push_journal(app: &App) -> Option<PathBuf> {
         .map(|path| path.with_file_name("provider-sync.db"))
 }
 
-/// Links comments that were posted to `target` before the review could be saved.
-pub(crate) fn recover_receipts(app: &mut App, target: &str) -> Result<()> {
+/// `None` for a journal value that this version cannot decode. An SQLite error is still an error.
+fn decode<T: serde::de::DeserializeOwned>(value: rusqlite::types::ValueRef) -> Option<T> {
+    match value {
+        rusqlite::types::ValueRef::Text(json) => serde_json::from_slice(json).ok(),
+        _ => None,
+    }
+}
+
+struct JournalEntry {
+    target: String,
+    submitted: ReviewComment,
+    receipt: Option<ReviewProviderComment>,
+}
+
+/// `None` for a damaged entry: a part cannot be decoded, or the parts do not agree.
+fn journal_entry(row: &rusqlite::Row) -> rusqlite::Result<Option<JournalEntry>> {
+    let key: Option<(String, String, String)> = decode(row.get_ref("operation_key")?);
+    let submitted: Option<ReviewComment> = decode(row.get_ref("submitted")?);
+    let (Some((target, local_key, operation)), Some(submitted)) = (key, submitted) else {
+        return Ok(None);
+    };
+    let receipt = match row.get_ref("receipt")? {
+        rusqlite::types::ValueRef::Null => None,
+        receipt => match decode(receipt) {
+            Some(receipt) => Some(receipt),
+            None => return Ok(None),
+        },
+    };
+    let agrees =
+        submitted.local_key == local_key && matches!(operation.as_str(), "create" | "reply");
+    Ok(agrees.then_some(JournalEntry {
+        target,
+        submitted,
+        receipt,
+    }))
+}
+
+/// The comments that were posted to `target`, and the number of damaged entries.
+fn read_journal(
+    app: &App,
+    target: &str,
+) -> Result<(Vec<(ReviewComment, ReviewProviderComment)>, usize)> {
+    let (mut receipts, mut unreadable) = (Vec::new(), 0);
     let Some(path) = push_journal(app).filter(|path| path.exists()) else {
-        return Ok(());
+        return Ok((receipts, unreadable));
     };
     let conn = rusqlite::Connection::open(path)?;
-    let mut stmt = conn.prepare(
-        "SELECT operation_key, submitted, receipt FROM mutations WHERE receipt IS NOT NULL",
+    // Oyo may have stopped between creating the file and the table.
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mutations')",
+        [],
+        |row| row.get(0),
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (key, submitted, receipt) = row?;
-        let key: Value = serde_json::from_str(&key)?;
-        if key[0].as_str() != Some(target) {
-            continue;
+    if !has_table {
+        return Ok((receipts, unreadable));
+    }
+    let mut stmt = conn.prepare("SELECT operation_key, submitted, receipt FROM mutations")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        match journal_entry(row)? {
+            Some(entry) if entry.target == target => {
+                receipts.extend(entry.receipt.map(|receipt| (entry.submitted, receipt)));
+            }
+            Some(_) => {}
+            None => unreadable += 1,
         }
-        let submitted = serde_json::from_str(&submitted)?;
-        let provider = serde_json::from_str(&receipt)?;
+    }
+    Ok((receipts, unreadable))
+}
+
+/// Links comments that were posted to `target` before the review could be saved.
+/// Skips entries that it cannot read: they must not block every later sync.
+pub(crate) fn recover_receipts(app: &mut App, target: &str) -> Result<()> {
+    let (receipts, unreadable) = read_journal(app, target)?;
+    for (submitted, provider) in receipts {
         app.apply_review_comment_receipt(&submitted, provider);
     }
+    app.note_unreadable_journal_entries(unreadable);
     Ok(())
+}
+
+/// For a push that did not recover receipts first. The push itself reports a journal error.
+pub(crate) fn note_unreadable_entries(app: &mut App, target: &str) {
+    if let Ok((_, unreadable)) = read_journal(app, target) {
+        app.note_unreadable_journal_entries(unreadable);
+    }
+}
+
+/// Whether another entry shows that this comment may already be posted to `target`.
+/// A damaged entry counts if it still names the comment anywhere.
+fn may_be_posted(
+    conn: &rusqlite::Connection,
+    target: &str,
+    local_key: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT operation_key, submitted, receipt FROM mutations
+         WHERE instr(operation_key, ?1) OR instr(submitted, ?1)",
+    )?;
+    let mut rows = stmt.query([local_key])?;
+    while let Some(row) = rows.next()? {
+        if journal_entry(row)?
+            .is_none_or(|entry| entry.target == target && entry.submitted.local_key == local_key)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl RemoteReviewContext {
@@ -277,26 +358,28 @@ impl<'a> JournaledPushOps<'a> {
         let create = matches!(operation, "create" | "reply");
         let key = serde_json::to_string(&(&self.target, &comment.local_key, operation))?;
         use rusqlite::OptionalExtension;
-        let receipt: Option<(String, Option<String>)> = conn
+        let entry = conn
             .query_row(
-                "SELECT submitted, receipt FROM mutations WHERE operation_key = ?1",
+                "SELECT operation_key, submitted, receipt FROM mutations WHERE operation_key = ?1",
                 [&key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                journal_entry,
             )
-            .optional()?;
-        if let Some((submitted, receipt)) = receipt {
-            return match receipt {
-                Some(receipt) => {
-                    let provider = serde_json::from_str(&receipt)?;
-                    let submitted: ReviewComment = serde_json::from_str(&submitted)?;
-                    if submitted.body == comment.body {
-                        Ok(provider)
-                    } else {
-                        self.inner.update(&provider, &comment.body)
-                    }
-                },
-                None => Err(anyhow!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id)),
+            .optional()?
+            .flatten();
+        if let Some(JournalEntry {
+            submitted,
+            receipt: Some(provider),
+            ..
+        }) = entry
+        {
+            return if submitted.body == comment.body {
+                Ok(provider)
+            } else {
+                self.inner.update(&provider, &comment.body)
             };
+        }
+        if may_be_posted(&conn, &self.target, &comment.local_key)? {
+            bail!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id);
         }
         if self.reviewed.is_some() {
             let review_db = rusqlite::Connection::open_with_flags(
@@ -475,6 +558,7 @@ pub(crate) fn run_cli(
     crate::print_review_notices(&mut app);
     let context = RemoteReviewContext::from_app(&app)?;
     context.recover_receipts(&mut app)?;
+    crate::print_review_notices(&mut app);
     let comments = match action {
         ReviewSyncAction::Push => app.review_comments_for_sync(),
         ReviewSyncAction::Pull | ReviewSyncAction::Sync => Ok(Vec::new()),
@@ -498,6 +582,7 @@ pub(crate) fn run_cli(
             }
         },
     };
+    crate::print_review_notices(&mut app);
     if json {
         println!(
             "{}",

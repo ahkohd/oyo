@@ -6496,7 +6496,9 @@ fn handle_review_pull_command(
     let mut app = review_app_for_pr(config, args, &revision, &pr, true)?;
     print_review_notices(&mut app);
     let user = provider_whoami(&pr)?;
-    let stats = pull_provider_comments_into_app(&mut app, &pr, &user)?;
+    let stats = pull_provider_comments_into_app(&mut app, &pr, &user);
+    print_review_notices(&mut app);
+    let stats = stats?;
     if json {
         println!(
             "{}",
@@ -6552,7 +6554,9 @@ fn handle_review_push_command(
     let mut app = review_app_for_pr(config, args, &revision, &pr, false)?;
     print_review_notices(&mut app);
     let user = provider_whoami(&pr)?;
-    let stats = push_app_comments_to_provider(&mut app, &pr, &user)?;
+    let stats = push_app_comments_to_provider(&mut app, &pr, &user);
+    print_review_notices(&mut app);
+    let stats = stats?;
     if json {
         println!(
             "{}",
@@ -9245,6 +9249,9 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         user.avatar_url.clone(),
                     );
                     let push = apply_push_outcome_to_app(app, outcome);
+                    if !app.is_remote_session() {
+                        remote_sync::note_unreadable_entries(app, &pr.url);
+                    }
                     if push.warnings.is_empty() {
                         app.mark_review_session_clean();
                     }

@@ -458,6 +458,8 @@ Oyo records each new comment and reply before it sends it. If the review could n
 
 If the connection fails after a comment may have reached the provider, or Oyo is stopped at that moment, Oyo holds the comment and shows a warning. Pull and check the provider. If the comment is there, remove your unsent copy. If it is not, remove your copy, write it again and push.
 
+If an entry in this record is damaged, Oyo warns with a count, skips the entry and leaves it unchanged. If the entry is for a comment that is not linked yet, Oyo holds that comment in the same way.
+
 GitHub uses `gh`. GitLab uses the matching host from `glab` configuration. Forgejo calls the host API with the token saved by `cb` or `fj`. Self-hosted Forgejo is live-verified. Self-hosted GitLab uses `glab` multi-host support but has not been live-verified.
 
 Custom providers use the provider command contract in config.

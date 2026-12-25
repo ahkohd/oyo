@@ -2326,10 +2326,23 @@ impl App {
         }
     }
 
+    /// Warns once, not on every sync of a session.
+    pub(crate) fn note_unreadable_journal_entries(&mut self, count: usize) {
+        if std::mem::replace(&mut self.review_journal_unreadable, count) == count {
+            return;
+        }
+        self.review_journal_notice = match count {
+            0 => None,
+            1 => Some("1 entry in the push journal could not be read and was skipped. If it is for an unsent comment, that comment is held.".to_string()),
+            _ => Some(format!("{count} entries in the push journal could not be read and were skipped. If they are for unsent comments, those comments are held.")),
+        };
+    }
+
     pub(crate) fn take_review_notices(&mut self) -> Vec<String> {
         [
             self.review_unreadable_notice.take(),
             self.review_kept_notice.take(),
+            self.review_journal_notice.take(),
         ]
         .into_iter()
         .flatten()

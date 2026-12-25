@@ -176,9 +176,13 @@ impl Checkout {
         fs::read_to_string(self.dir.join("gh/posted")).map_or(0, |posted| posted.lines().count())
     }
 
-    fn open(&self, name: &str) -> Connection {
+    fn path(&self, name: &str) -> PathBuf {
         let workspace = fs::read_dir(self.dir.join("reviews")).unwrap().next();
-        Connection::open(workspace.unwrap().unwrap().path().join(name)).unwrap()
+        workspace.unwrap().unwrap().path().join(name)
+    }
+
+    fn open(&self, name: &str) -> Connection {
+        Connection::open(self.path(name)).unwrap()
     }
 
     /// Makes the database refuse the rows that match, as a lock or a full disk would.
@@ -286,4 +290,80 @@ fn a_recovered_reply_stays_in_its_thread() {
         )
         .unwrap();
     assert_eq!(thread.as_deref(), Some("thread"));
+}
+
+#[test]
+fn sync_treats_a_journal_without_its_table_as_empty() {
+    let checkout = Checkout::new();
+    fs::write(checkout.path("provider-sync.db"), "").unwrap();
+    checkout.sync("pull", true);
+    assert_eq!(checkout.sync("push", true)["created"], 1);
+
+    fs::write(
+        checkout.path("provider-sync.db"),
+        "not a database".repeat(100),
+    )
+    .unwrap();
+    assert!(!checkout.review(&["pull"]).status.success());
+}
+
+#[test]
+fn an_unreadable_journal_entry_holds_only_its_own_comment() {
+    let read = |checkout: &Checkout| -> Vec<(String, String, Option<String>)> {
+        let journal = checkout.open("provider-sync.db");
+        let mut rows = journal
+            .prepare("SELECT operation_key, submitted, receipt FROM mutations")
+            .unwrap();
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    for damage in [
+        "receipt = substr(receipt, 1, 20)",
+        "submitted = substr(submitted, 1, 60)",
+        "operation_key = substr(operation_key, 1, 10)",
+        "operation_key = 'x' || operation_key, submitted = 'x'",
+        "operation_key = operation_key || ' ', receipt = substr(receipt, 1, 20)",
+        "operation_key = replace(operation_key, 'create', 'creatd'), receipt = NULL",
+        "operation_key = replace(operation_key, '\",\"create', 'x\",\"create'), receipt = NULL",
+        "submitted = json_set(submitted, '$.localKey', 'x'), receipt = NULL",
+    ] {
+        let checkout = Checkout::new();
+        checkout
+            .refuse_saves("comments WHEN json_extract(NEW.comment_json, '$.provider') IS NOT NULL");
+        checkout.sync("push", false);
+        checkout.allow_saves();
+        checkout
+            .open("provider-sync.db")
+            .execute_batch(&format!("UPDATE mutations SET {damage}"))
+            .unwrap();
+        let entries = read(&checkout);
+
+        for action in ["push", "pull"] {
+            let output = checkout.review(&[action]);
+            assert!(output.status.success(), "{damage}: {output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(stderr.matches("1 entry in the push journal").count(), 1);
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            if action == "push" {
+                let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let warning = value["warnings"][0].as_str().unwrap();
+                assert!(warning.contains("uncertain publication outcome"), "{value}");
+            }
+            assert_eq!(checkout.posted(), 1, "{damage}");
+        }
+        assert_eq!(read(&checkout), entries);
+    }
+
+    let checkout = Checkout::new();
+    checkout
+        .open("provider-sync.db")
+        .execute_batch(
+            "CREATE TABLE mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);
+             INSERT INTO mutations VALUES ('x', 'x', 'x'), ('y', 'y', NULL);",
+        )
+        .unwrap();
+    let output = checkout.review(&["push"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("2 entries in the push journal"));
+    assert_eq!(checkout.posted(), 1);
 }

@@ -1136,6 +1136,8 @@ pub struct App {
     review_unreadable_ids: std::collections::BTreeSet<i64>,
     review_unreadable_notice: Option<String>,
     review_kept_notice: Option<String>,
+    review_journal_notice: Option<String>,
+    review_journal_unreadable: usize,
     /// Last matched display index for search navigation
     search_last_target: Option<usize>,
     /// Pending scroll to a search target
@@ -1682,6 +1684,8 @@ impl App {
             review_unreadable_ids: Default::default(),
             review_unreadable_notice: None,
             review_kept_notice: None,
+            review_journal_notice: None,
+            review_journal_unreadable: 0,
             search_last_target: None,
             needs_scroll_to_search: false,
             search_target: None,
