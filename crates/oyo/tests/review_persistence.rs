@@ -218,11 +218,11 @@ fn failed_review_mutations_report_error_and_can_be_retried() {
     assert_eq!(review.status(), before);
 
     let mutation = review.json(&["comment", "resolve", "1"]);
-    assert_eq!(mutation["changedComments"], json!([1, 2]));
+    assert_eq!(mutation["changedComments"], json!([1]));
     assert_eq!(review.status()["comments"][0]["resolved"], true);
     assert_eq!(
         review.json(&["comment", "resolve", "1"])["changedComments"],
-        json!([])
+        json!([1])
     );
 }
 

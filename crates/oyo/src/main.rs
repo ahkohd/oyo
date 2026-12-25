@@ -7120,11 +7120,11 @@ fn handle_review_comment_command(
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
-            let Some(changed) = app.set_review_comment_resolved_from_cli(comment_id, true)? else {
+            if !app.set_review_comment_resolved_from_cli(comment_id, true)? {
                 anyhow::bail!("No comment matches id {comment_id}");
-            };
+            }
             if *json {
-                mutation_json(&app, changed)
+                mutation_json(&app, vec![comment_id])
             } else {
                 print_review_target_header(&app);
                 println!("Resolved comment {comment_id}.");
@@ -7143,11 +7143,11 @@ fn handle_review_comment_command(
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
-            let Some(changed) = app.set_review_comment_resolved_from_cli(comment_id, false)? else {
+            if !app.set_review_comment_resolved_from_cli(comment_id, false)? {
                 anyhow::bail!("No comment matches id {comment_id}");
-            };
+            }
             if *json {
-                mutation_json(&app, changed)
+                mutation_json(&app, vec![comment_id])
             } else {
                 print_review_target_header(&app);
                 println!("Reopened comment {comment_id}.");
@@ -13005,8 +13005,7 @@ mod tests {
             .unwrap();
         assert!(app
             .set_review_comment_resolved_from_cli(resolved, true)
-            .unwrap()
-            .is_some());
+            .unwrap());
 
         let value = review_status_json_value(
             &app,

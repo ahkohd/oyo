@@ -4022,11 +4022,7 @@ impl App {
         ));
     }
 
-    fn update_review_thread_resolution(
-        &mut self,
-        idx: usize,
-        resolved: bool,
-    ) -> (Vec<usize>, Vec<usize>) {
+    fn update_review_thread_resolution(&mut self, idx: usize, resolved: bool) -> Vec<usize> {
         let pending_snapshot = self.review_live_diff().remote_snapshot.clone();
         let thread_key = self
             .review_comments
@@ -4043,7 +4039,7 @@ impl App {
                 .collect::<FxHashSet<_>>()
         });
         let mut members = Vec::new();
-        let mut changed = Vec::new();
+        let mut changed = false;
         for (index, comment) in self.review_comments.iter_mut().enumerate() {
             if comment.deleted
                 || thread_member_ids
@@ -4065,12 +4061,12 @@ impl App {
                     .is_none_or(|remote| remote != resolved);
             }
             comment.updated_at = bumped_ts(comment.updated_at);
-            changed.push(index);
+            changed = true;
         }
-        if !changed.is_empty() {
+        if changed {
             self.touch_review_state();
         }
-        (members, changed)
+        members
     }
 
     fn toggle_review_comment_resolved_by_anchor(&mut self, anchor_key: String) -> bool {
@@ -8573,20 +8569,15 @@ impl App {
         &mut self,
         id: u64,
         resolved: bool,
-    ) -> anyhow::Result<Option<Vec<u64>>> {
+    ) -> anyhow::Result<bool> {
         let Some(idx) = self.review_comments.iter().position(|comment| {
             comment.id == id && !comment.deleted && !review_comment_is_reply(comment)
         }) else {
-            return Ok(None);
+            return Ok(false);
         };
-        let (members, changed) = self.update_review_thread_resolution(idx, resolved);
+        let members = self.update_review_thread_resolution(idx, resolved);
         self.try_persist_review_session(&members)?;
-        Ok(Some(
-            changed
-                .into_iter()
-                .map(|index| self.review_comments[index].id)
-                .collect(),
-        ))
+        Ok(true)
     }
 
     pub(crate) fn review_comments_for_sync(&mut self) -> Vec<ReviewComment> {
@@ -11200,17 +11191,11 @@ mod tests {
         let edited = app.review_comments[0].updated_at;
         assert!(edited > updated);
 
-        assert!(app
-            .set_review_comment_resolved_from_cli(id, true)
-            .unwrap()
-            .is_some());
+        assert!(app.set_review_comment_resolved_from_cli(id, true).unwrap());
         let resolved = app.review_comments[0].updated_at;
         assert!(resolved > edited);
 
-        assert!(app
-            .set_review_comment_resolved_from_cli(id, false)
-            .unwrap()
-            .is_some());
+        assert!(app.set_review_comment_resolved_from_cli(id, false).unwrap());
         assert!(app.review_comments[0].updated_at > resolved);
     }
 
@@ -11279,26 +11264,17 @@ mod tests {
         app.review_comments = vec![first, reply, issue, local];
 
         assert!(app.review_comment_is_reply_id(2));
-        assert!(!app
-            .set_review_comment_resolved_from_cli(2, true)
-            .unwrap()
-            .is_some());
+        assert!(!app.set_review_comment_resolved_from_cli(2, true).unwrap());
         assert!(!app.review_comments[0].resolved);
         assert!(!app.review_comments[1].resolved);
 
-        assert!(app
-            .set_review_comment_resolved_from_cli(1, true)
-            .unwrap()
-            .is_some());
+        assert!(app.set_review_comment_resolved_from_cli(1, true).unwrap());
         assert!(app.review_comments[0].resolved);
         assert!(app.review_comments[1].resolved);
         assert!(!app.review_comments[2].resolved);
         assert!(!app.review_comments[3].resolved);
 
-        assert!(app
-            .set_review_comment_resolved_from_cli(4, true)
-            .unwrap()
-            .is_some());
+        assert!(app.set_review_comment_resolved_from_cli(4, true).unwrap());
         assert!(app.review_comments[3].resolved);
 
         assert_eq!(
@@ -11928,8 +11904,7 @@ mod tests {
         assert!(viewer.should_quit);
         assert!(source
             .set_review_comment_resolved_from_cli(id, true)
-            .unwrap()
-            .is_some());
+            .unwrap());
         assert!(reopened.load_review_snapshot_into_current_target("source"));
         assert!(reopened.review_comments[0].resolved);
         let _ = std::fs::remove_dir_all(base);
@@ -11956,8 +11931,7 @@ mod tests {
         assert!(viewer.load_review_snapshot_into_current_target("snapshot"));
         assert!(winner
             .set_review_comment_resolved_from_cli(first, true)
-            .unwrap()
-            .is_some());
+            .unwrap());
         viewer.submit_review_and_quit();
         assert!(viewer.should_quit);
         assert!(!viewer.review_save_failed);
@@ -13307,8 +13281,7 @@ mod tests {
         assert!(!external.comments_tab_unseen);
         assert!(external
             .set_review_comment_resolved_from_cli(id, true)
-            .unwrap()
-            .is_some());
+            .unwrap());
 
         loaded.multi_diff.files.clear();
         loaded.last_review_db_check = Instant::now() - Duration::from_secs(2);
