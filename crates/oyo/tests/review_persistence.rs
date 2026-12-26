@@ -375,3 +375,65 @@ fn status_and_comment_accept_the_same_saved_review_key() {
         assert_eq!(comments, [(1, true), (2, false)], "{command}");
     }
 }
+
+#[test]
+fn comment_commands_open_the_saved_bookmark_review_for_a_jj_change_id() {
+    if Command::new("jj").arg("--version").output().is_err() {
+        return;
+    }
+    let mut review = Review::new();
+    let jj = |args: &[&str]| {
+        let output = Command::new("jj")
+            .current_dir(&review.dir)
+            .env("XDG_CONFIG_HOME", review.dir.join("config"))
+            .args(["--config", "signing.behavior=\"drop\""])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    fs::write(review.dir.join(".git/info/exclude"), "config\nreviews\n").unwrap();
+    jj(&["git", "init", "--colocate"]);
+    let trunk = review.git(&["rev-parse", "HEAD"]);
+    jj(&[
+        "config",
+        "set",
+        "--repo",
+        "revset-aliases.'trunk()'",
+        trunk.trim(),
+    ]);
+    fs::write(review.dir.join("file.txt"), "change\ncontext\n").unwrap();
+    jj(&["bookmark", "create", "feature", "-r", "@"]);
+    let change_id = jj(&["log", "--no-graph", "-r", "@", "-T", "change_id.short(8)"]);
+
+    review.target = "@".to_owned();
+    review.add_line();
+    let change = review.status();
+    review.target = "feature".to_owned();
+    review.add_line();
+    let bookmark = review.status();
+    assert_ne!(change["reviewKey"], bookmark["reviewKey"]);
+    // `oy review` lists the review that was saved last.
+    Connection::open(change["reviewDb"].as_str().unwrap())
+        .unwrap()
+        .execute(
+            "UPDATE reviews SET updated_at = updated_at - 60 WHERE review_key = ?1",
+            [change["reviewKey"].as_str().unwrap()],
+        )
+        .unwrap();
+
+    review.target = change_id;
+    assert_eq!(review.status()["reviewKey"], change["reviewKey"]);
+    let comments = review.json(&["comment"]);
+    assert_eq!(comments["reviewKey"], bookmark["reviewKey"]);
+    let resolved = review.json(&["comment", "resolve", "1"]);
+    assert_eq!(resolved["reviewKey"], bookmark["reviewKey"]);
+    let removed = review.json(&["comment", "rm", "1", "--yes"]);
+    assert_eq!(removed["reviewKey"], bookmark["reviewKey"]);
+
+    review.target = "@".to_owned();
+    let kept = review.status();
+    assert_eq!(kept["comments"].as_array().unwrap().len(), 1);
+    assert_eq!(kept["comments"][0]["resolved"], false);
+}
