@@ -345,3 +345,33 @@ fn unreadable_comments_are_reported_on_stderr_and_left_unchanged() {
     assert_eq!(review.json(&["abandon"])["abandoned"], true);
     assert!(rows().is_empty());
 }
+
+#[test]
+fn status_and_comment_accept_the_same_saved_review_key() {
+    let mut review = Review::new();
+    review.target = "@".to_owned();
+    fs::write(review.dir.join("file.txt"), "working tree\ncontext\n").unwrap();
+    review.add_line();
+    review.add_line();
+    review.json(&["comment", "resolve", "1"]);
+    let status = review.status();
+    review.target = status["reviewKey"].as_str().unwrap().to_owned();
+
+    for command in ["comment", "status"] {
+        let result = review.json(&[command]);
+        assert_eq!(result["reviewKey"], review.target);
+        let mut comments = result["comments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|comment| {
+                (
+                    comment["id"].as_u64().unwrap(),
+                    comment["resolved"].as_bool().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        comments.sort_unstable();
+        assert_eq!(comments, [(1, true), (2, false)], "{command}");
+    }
+}
