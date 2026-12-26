@@ -5185,12 +5185,8 @@ fn github_repo_endpoint(pr: &ProviderPr, path: impl std::fmt::Display) -> String
 
 fn github_create_comment(pr: &ProviderPr, comment: &ReviewComment) -> Result<GhComment> {
     let endpoint = github_repo_endpoint(pr, format!("pulls/{}/comments", pr.number));
-    gh_api_json(
-        &pr.host,
-        "POST",
-        &endpoint,
-        github_comment_body(pr, comment)?,
-    )
+    let body = github_comment_body(pr, comment).map_err(remote_sync::WriteFailure::NotAttempted)?;
+    gh_api_json(&pr.host, "POST", &endpoint, body)
 }
 
 fn github_create_reply(pr: &ProviderPr, parent_comment_id: &str, body: &str) -> Result<GhComment> {
@@ -5626,9 +5622,10 @@ struct ReviewPullStats {
     pulled: usize,
     skipped: usize,
     changed: Vec<u64>,
+    save_error: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ReviewPushStats {
     created: usize,
     updated: usize,
@@ -5637,6 +5634,7 @@ struct ReviewPushStats {
     skipped: usize,
     changed: Vec<u64>,
     warnings: Vec<String>,
+    save_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -5750,6 +5748,8 @@ fn apply_provider_comments_to_app(
     app: &mut App,
     data: ReviewPullRemoteData,
 ) -> Result<ReviewPullStats> {
+    // A comment posted before a failed save must not be imported as a new one.
+    remote_sync::recover_receipts(app, &data.pr().url.clone())?;
     let mut changed = Vec::new();
     let mut skipped = 0usize;
     match data {
@@ -5828,7 +5828,17 @@ fn apply_provider_comments_to_app(
         pulled: changed.len(),
         skipped,
         changed,
+        save_error: None,
     })
+}
+
+fn save_pulled_comments(app: &mut App, data: ReviewPullRemoteData) -> Result<ReviewPullStats> {
+    let mut stats = apply_provider_comments_to_app(app, data)?;
+    stats.save_error = app
+        .retry_failed_review_save()
+        .err()
+        .map(|error| format!("The pulled comments were not saved. Pull again. {error:#}"));
+    Ok(stats)
 }
 
 fn pull_provider_comments_into_app(
@@ -5837,7 +5847,7 @@ fn pull_provider_comments_into_app(
     user: &ProviderUser,
 ) -> Result<ReviewPullStats> {
     let data = fetch_provider_comments_for_pull(pr.clone(), user.clone())?;
-    apply_provider_comments_to_app(app, data)
+    save_pulled_comments(app, data)
 }
 
 trait ReviewProviderPushOps {
@@ -6017,9 +6027,19 @@ fn push_review_comments_to_provider(
     comments: Vec<ReviewComment>,
     pr: &ProviderPr,
     user: &ProviderUser,
+    journal: Option<PathBuf>,
 ) -> Result<ReviewPushOutcome> {
-    let mut ops = provider_adapter(pr.provider)?.push_ops(pr, user);
-    push_review_comments_to_provider_with_ops(comments, pr, ops.as_mut())
+    let ops = provider_adapter(pr.provider)?.push_ops(pr, user);
+    let mut ops = remote_sync::JournaledPushOps::for_checkout(ops, pr, journal);
+    push_review_comments_to_provider_with_ops(comments, pr, &mut ops)
+}
+
+/// The answer to a write does not name the review thread.
+fn keep_thread_link(answer: &mut ReviewProviderComment, sent: &ReviewProviderComment) {
+    answer.in_reply_to_id.clone_from(&sent.in_reply_to_id);
+    answer.thread_id.clone_from(&sent.thread_id);
+    answer.thread_resolved = sent.thread_resolved;
+    answer.resolved_dirty = sent.resolved_dirty;
 }
 
 fn push_review_comments_to_provider_with_ops<O>(
@@ -6155,12 +6175,7 @@ where
                         continue;
                     }
                 };
-                clean_provider
-                    .in_reply_to_id
-                    .clone_from(&provider.in_reply_to_id);
-                clean_provider.thread_id.clone_from(&provider.thread_id);
-                clean_provider.thread_resolved = provider.thread_resolved;
-                clean_provider.resolved_dirty = provider.resolved_dirty;
+                keep_thread_link(&mut clean_provider, provider);
                 changes.push(ReviewPushChange {
                     submitted: comment.clone(),
                     id: comment.id,
@@ -6201,12 +6216,7 @@ where
         let parent_comment_id = provider.in_reply_to_id.as_deref().unwrap_or_default();
         match ops.create_reply(&provider, body) {
             Ok(mut clean_provider) => {
-                clean_provider
-                    .in_reply_to_id
-                    .clone_from(&provider.in_reply_to_id);
-                clean_provider.thread_id.clone_from(&provider.thread_id);
-                clean_provider.thread_resolved = provider.thread_resolved;
-                clean_provider.resolved_dirty = provider.resolved_dirty;
+                keep_thread_link(&mut clean_provider, &provider);
                 changes.push(ReviewPushChange {
                     submitted: comment.clone(),
                     id,
@@ -6285,7 +6295,23 @@ fn apply_push_outcome_to_app(app: &mut App, outcome: ReviewPushOutcome) -> Revie
         skipped: outcome.skipped,
         changed,
         warnings: outcome.warnings,
+        save_error: None,
     }
+}
+
+fn unsaved_push_stats(error: &anyhow::Error) -> ReviewPushStats {
+    ReviewPushStats {
+        save_error: Some(format!("{error:#}")),
+        ..Default::default()
+    }
+}
+
+fn save_push_outcome(app: &mut App, outcome: ReviewPushOutcome) -> ReviewPushStats {
+    let mut stats = apply_push_outcome_to_app(app, outcome);
+    stats.save_error = app.retry_failed_review_save().err().map(|error| {
+        format!("The changes were pushed, but the review was not saved. Push again to finish; posted comments are not posted again. {error:#}")
+    });
+    stats
 }
 
 fn push_app_comments_to_provider(
@@ -6294,8 +6320,14 @@ fn push_app_comments_to_provider(
     user: &ProviderUser,
 ) -> Result<ReviewPushStats> {
     app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo);
-    let outcome = push_review_comments_to_provider(app.review_comments_for_sync(), pr, user)?;
-    Ok(apply_push_outcome_to_app(app, outcome))
+    remote_sync::recover_receipts(app, &pr.url)?;
+    let comments = match app.review_comments_for_sync() {
+        Ok(comments) => comments,
+        Err(error) => return Ok(unsaved_push_stats(&error)),
+    };
+    let journal = remote_sync::push_journal(app);
+    let outcome = push_review_comments_to_provider(comments, pr, user, journal)?;
+    Ok(save_push_outcome(app, outcome))
 }
 
 enum ReviewSyncWorkerResult {
@@ -6368,11 +6400,12 @@ fn spawn_review_push_worker(
     pr: ProviderPr,
     user: ProviderUser,
     comments: Vec<ReviewComment>,
+    journal: Option<PathBuf>,
 ) -> ReviewSyncWorker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
-            let outcome = push_review_comments_to_provider(comments, &pr, &user)?;
+            let outcome = push_review_comments_to_provider(comments, &pr, &user, journal)?;
             Ok(ReviewSyncWorkerResult::Push {
                 action,
                 pr: Box::new(pr),
@@ -6394,13 +6427,14 @@ fn spawn_review_push_request_worker(
     target: Option<String>,
     remote: String,
     comments: Vec<ReviewComment>,
+    journal: Option<PathBuf>,
 ) -> ReviewSyncWorker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
             let (_target, _remote, pr, _revision) = resolve_sync_target_parts(target, remote)?;
             let user = provider_whoami(&pr)?;
-            let outcome = push_review_comments_to_provider(comments, &pr, &user)?;
+            let outcome = push_review_comments_to_provider(comments, &pr, &user, journal)?;
             Ok(ReviewSyncWorkerResult::Push {
                 action,
                 pr: Box::new(pr),
@@ -6415,6 +6449,16 @@ fn spawn_review_push_request_worker(
         remote_context: None,
         canceled: Default::default(),
     }
+}
+
+/// Ends the sync with an error if the review cannot be saved.
+fn comments_to_push(app: &mut App) -> Option<Vec<ReviewComment>> {
+    app.review_comments_for_sync()
+        .map_err(|error| {
+            app.set_review_sync_status(None);
+            app.notify(ToastEvent::SelectionActionFailed(format!("{error:#}")));
+        })
+        .ok()
 }
 
 fn review_remote_options() -> Result<Vec<ReviewRemoteOption>> {
@@ -6452,14 +6496,16 @@ fn handle_review_pull_command(
     let mut app = review_app_for_pr(config, args, &revision, &pr, true)?;
     print_review_notices(&mut app);
     let user = provider_whoami(&pr)?;
-    let stats = pull_provider_comments_into_app(&mut app, &pr, &user)?;
+    let stats = pull_provider_comments_into_app(&mut app, &pr, &user);
+    print_review_notices(&mut app);
+    let stats = stats?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&review_json_with_target(
                 &app,
                 serde_json::json!({
-                    "ok": true,
+                    "ok": stats.save_error.is_none(),
                     "provider": pr.provider.id(),
                     "repo": pr.repo,
                     "url": pr.url,
@@ -6469,6 +6515,7 @@ fn handle_review_pull_command(
                     "pulled": stats.pulled,
                     "skipped": stats.skipped,
                     "changedComments": stats.changed,
+                    "saveError": stats.save_error,
                 }),
             ))?
         );
@@ -6482,7 +6529,7 @@ fn handle_review_pull_command(
             );
         }
     }
-    Ok(())
+    stats.save_error.map_or(Ok(()), |error| Err(anyhow!(error)))
 }
 
 fn handle_review_push_command(
@@ -6507,14 +6554,16 @@ fn handle_review_push_command(
     let mut app = review_app_for_pr(config, args, &revision, &pr, false)?;
     print_review_notices(&mut app);
     let user = provider_whoami(&pr)?;
-    let stats = push_app_comments_to_provider(&mut app, &pr, &user)?;
+    let stats = push_app_comments_to_provider(&mut app, &pr, &user);
+    print_review_notices(&mut app);
+    let stats = stats?;
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&review_json_with_target(
                 &app,
                 serde_json::json!({
-                    "ok": true,
+                    "ok": stats.save_error.is_none(),
                     "provider": pr.provider.id(),
                     "repo": pr.repo,
                     "url": pr.url,
@@ -6528,6 +6577,7 @@ fn handle_review_push_command(
                     "skipped": stats.skipped,
                     "changedComments": stats.changed,
                     "warnings": stats.warnings,
+                    "saveError": stats.save_error,
                 }),
             ))?
         );
@@ -6544,7 +6594,7 @@ fn handle_review_push_command(
             eprintln!("Warning: {warning}");
         }
     }
-    Ok(())
+    stats.save_error.map_or(Ok(()), |error| Err(anyhow!(error)))
 }
 
 fn review_log_entries(config: &config::Config, args: &Args) -> Result<Vec<serde_json::Value>> {
@@ -9156,21 +9206,19 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                     set_review_pr_target_metadata(app, &pr);
                     match apply_provider_comments_to_app(app, *data) {
                         Ok(pull) if action == ReviewSyncAction::Sync => {
-                            review_sync_pull_stats = Some(pull);
-                            review_sync_worker = Some(if app.is_remote_session() {
-                                remote_sync::spawn(
-                                    ReviewSyncAction::Push,
-                                    remote_sync::RemoteReviewContext::from_app(app)?,
-                                    app.review_comments_for_sync(),
-                                )
-                            } else {
-                                spawn_review_push_worker(
-                                    action,
-                                    pr,
-                                    user,
-                                    app.review_comments_for_sync(),
-                                )
-                            });
+                            if let Some(comments) = comments_to_push(app) {
+                                review_sync_pull_stats = Some(pull);
+                                review_sync_worker = Some(if app.is_remote_session() {
+                                    remote_sync::spawn(
+                                        ReviewSyncAction::Push,
+                                        remote_sync::RemoteReviewContext::from_app(app)?,
+                                        comments,
+                                    )
+                                } else {
+                                    let journal = remote_sync::push_journal(app);
+                                    spawn_review_push_worker(action, pr, user, comments, journal)
+                                });
+                            }
                         }
                         Ok(pull) => {
                             app.mark_review_session_clean();
@@ -9201,6 +9249,9 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         user.avatar_url.clone(),
                     );
                     let push = apply_push_outcome_to_app(app, outcome);
+                    if !app.is_remote_session() {
+                        remote_sync::note_unreadable_entries(app, &pr.url);
+                    }
                     if push.warnings.is_empty() {
                         app.mark_review_session_clean();
                     }
@@ -9210,6 +9261,7 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                             pulled: 0,
                             skipped: 0,
                             changed: Vec::new(),
+                            save_error: None,
                         });
                         app.notify(ToastEvent::SelectionActionStarted(format!(
                             "Synced: pulled {}, created {}, updated {}, deleted {}, threads {}",
@@ -9264,11 +9316,13 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                             }
                             app.set_review_sync_status(Some(request.action));
                             review_sync_pull_stats = None;
-                            review_sync_worker = Some(remote_sync::spawn(
-                                request.action,
-                                context,
-                                app.review_comments_for_sync(),
-                            ));
+                            let comments = match request.action {
+                                ReviewSyncAction::Push => comments_to_push(app),
+                                ReviewSyncAction::Pull | ReviewSyncAction::Sync => Some(Vec::new()),
+                            };
+                            review_sync_worker = comments.map(|comments| {
+                                remote_sync::spawn(request.action, context, comments)
+                            });
                         }
                         Err(error) => {
                             app.notify(ToastEvent::SelectionActionFailed(error.to_string()))
@@ -9301,17 +9355,21 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                     app.set_review_sync_status(Some(request.action));
                     review_sync_pull_stats = None;
                     let target = app.review_pull_request_lookup_target(Some(&remote));
-                    review_sync_worker = Some(match request.action {
-                        ReviewSyncAction::Push => spawn_review_push_request_worker(
-                            request.action,
-                            target,
-                            remote,
-                            app.review_comments_for_sync(),
-                        ),
+                    review_sync_worker = match request.action {
+                        ReviewSyncAction::Push => comments_to_push(app).map(|comments| {
+                            let journal = remote_sync::push_journal(app);
+                            spawn_review_push_request_worker(
+                                request.action,
+                                target,
+                                remote,
+                                comments,
+                                journal,
+                            )
+                        }),
                         ReviewSyncAction::Pull | ReviewSyncAction::Sync => {
-                            spawn_review_pull_worker(request.action, target, remote)
+                            Some(spawn_review_pull_worker(request.action, target, remote))
                         }
-                    });
+                    };
                 }
             }
             needs_draw = true;
@@ -11087,7 +11145,7 @@ mod tests {
         )
         .unwrap();
 
-        let comments = app.review_comments_for_sync();
+        let comments = app.review_comments_for_sync().unwrap();
         assert_eq!(
             comments[0].anchor.old_range,
             Some(ReviewRange { start: 1, end: 1 })

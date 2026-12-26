@@ -2326,10 +2326,23 @@ impl App {
         }
     }
 
+    /// Warns once, not on every sync of a session.
+    pub(crate) fn note_unreadable_journal_entries(&mut self, count: usize) {
+        if std::mem::replace(&mut self.review_journal_unreadable, count) == count {
+            return;
+        }
+        self.review_journal_notice = match count {
+            0 => None,
+            1 => Some("1 entry in the push journal could not be read and was skipped. If it is for an unsent comment, that comment is held.".to_string()),
+            _ => Some(format!("{count} entries in the push journal could not be read and were skipped. If they are for unsent comments, those comments are held.")),
+        };
+    }
+
     pub(crate) fn take_review_notices(&mut self) -> Vec<String> {
         [
             self.review_unreadable_notice.take(),
             self.review_kept_notice.take(),
+            self.review_journal_notice.take(),
         ]
         .into_iter()
         .flatten()
@@ -7956,6 +7969,14 @@ impl App {
         }
     }
 
+    /// Tries a failed save once more, so that the caller can report it.
+    pub(crate) fn retry_failed_review_save(&mut self) -> anyhow::Result<()> {
+        if self.review_save_failed {
+            self.save_review_for_switch()?;
+        }
+        Ok(())
+    }
+
     fn try_persist_review_session(&mut self, require_live: &[usize]) -> anyhow::Result<()> {
         use anyhow::Context as _;
 
@@ -9003,13 +9024,15 @@ impl App {
         Ok(true)
     }
 
-    pub(crate) fn review_comments_for_sync(&mut self) -> Vec<ReviewComment> {
+    /// Fails if the review cannot be saved: a later push would not know what was sent.
+    pub(crate) fn review_comments_for_sync(&mut self) -> anyhow::Result<Vec<ReviewComment>> {
         for comment in &mut self.review_comments {
             if comment.local_key.is_empty() {
                 comment.local_key = new_review_local_key();
             }
         }
-        self.persist_review_session();
+        self.save_review_for_switch()
+            .context("Nothing was pushed, because the review could not be saved")?;
         let mut comments = self.review_comments.clone();
         let previous_file = self.multi_diff.selected_index;
         for comment in &mut comments {
@@ -9096,7 +9119,7 @@ impl App {
             }
         }
         self.multi_diff.select_file(previous_file);
-        comments
+        Ok(comments)
     }
 
     pub(crate) fn apply_review_comment_receipt(
@@ -10082,7 +10105,7 @@ mod tests {
         .unwrap();
         app.review_comments[0].anchor.old_range = Some(ReviewRange { start: 1, end: 1 });
 
-        let comments = app.review_comments_for_sync();
+        let comments = app.review_comments_for_sync().unwrap();
         assert_eq!(comments[0].anchor.old_range, None);
         assert_eq!(
             comments[0].anchor.new_range,
@@ -10113,7 +10136,7 @@ mod tests {
         app.review_comments[0].anchor.old_range = Some(ReviewRange { start: 2, end: 2 });
         app.multi_diff.mark_diff_computing(0);
 
-        let comments = app.review_comments_for_sync();
+        let comments = app.review_comments_for_sync().unwrap();
         assert_eq!(comments[0].anchor.old_range, None);
         assert_eq!(
             comments[0].anchor.new_range,
@@ -12474,7 +12497,11 @@ mod tests {
         assert!(app.set_review_comment_resolved_from_cli(2, true).unwrap());
         assert_eq!(add_line_comment(&mut app, "added"), 5);
         assert!(app.remove_review_comment_from_cli(2).unwrap());
-        assert!(app.review_comments_for_sync().iter().all(|c| c.id != 3));
+        assert!(app
+            .review_comments_for_sync()
+            .unwrap()
+            .iter()
+            .all(|c| c.id != 3));
         // The same comment is reported once.
         assert!(app.take_review_notices().is_empty());
         assert_eq!(
@@ -12699,7 +12726,7 @@ mod tests {
         assert_eq!(app.take_review_notices().len(), 1);
         assert_eq!(add_line_comment(&mut app, "second"), 4);
         // Push publishes a comment without a parent as a new thread.
-        let reply = &app.review_comments_for_sync()[1];
+        let reply = &app.review_comments_for_sync().unwrap()[1];
         assert_eq!(reply.body, "local reply");
         assert!(reply.in_reply_to.is_some());
         assert!(app
@@ -13033,6 +13060,7 @@ mod tests {
         assert!(app.remove_review_comment_from_cli(reply_id).unwrap());
         assert!(app
             .review_comments_for_sync()
+            .unwrap()
             .iter()
             .all(|comment| comment.id != reply_id));
     }

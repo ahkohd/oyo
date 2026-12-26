@@ -1,0 +1,369 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+
+/// Answers for one pull request and appends each new comment to `posted`.
+const FAKE_GH: &str = r#"#!/bin/sh
+cd "$FAKE_GH_DIR" || exit 98
+case "$*" in
+  "api graphql "*) cat threads.json ;;
+  "api user "*) echo '{"login":"me"}' ;;
+  "api repos/owner/repo "*) echo '{"full_name":"owner/repo"}' ;;
+  "pr view "*) cat pr.json ;;
+  *" -X POST repos/owner/repo/pulls/7/comments/101/replies "*)
+    cat >> posted
+    echo >> posted
+    cat reply.json ;;
+  *" -X POST repos/owner/repo/pulls/7/comments "*)
+    cat >> posted
+    echo >> posted
+    if [ -e lose-answer ]; then
+      echo 'error connecting to api.github.com' >&2
+      exit 1
+    fi
+    cat comment.json ;;
+  "api repos/owner/repo/pulls/7/comments "*) cat comments.json ;;
+  "api repos/owner/repo/issues/7/comments "* | "api repos/owner/repo/pulls/7/reviews "*) echo '[]' ;;
+  *) echo "unexpected gh call: $*" >&2; exit 98 ;;
+esac
+"#;
+
+struct Checkout {
+    dir: PathBuf,
+}
+
+impl Drop for Checkout {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Checkout {
+    /// A branch with a pull request and one comment that was not pushed.
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let checkout = Self {
+            dir: std::env::temp_dir().join(format!("oyo-sync-{}-{number}", std::process::id())),
+        };
+        for name in ["repo", "bin", "gh", "config/oyo"] {
+            fs::create_dir_all(checkout.dir.join(name)).unwrap();
+        }
+        fs::write(checkout.dir.join("config/oyo/config.toml"), "").unwrap();
+        let gh = checkout.dir.join("bin/gh");
+        fs::write(&gh, FAKE_GH).unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+
+        checkout.git(&["init", "-qb", "main"]);
+        checkout.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/owner/repo.git",
+        ]);
+        checkout.commit("base");
+        let base = checkout.git(&["rev-parse", "HEAD"]);
+        checkout.git(&["checkout", "-qb", "feature"]);
+        checkout.commit("changed");
+        let head = checkout.git(&["rev-parse", "HEAD"]);
+        checkout.answer(
+            "pr.json",
+            json!({
+                "number": 7, "title": "Change", "url": "https://github.com/owner/repo/pull/7",
+                "baseRefName": "main", "headRefName": "feature",
+                "baseRefOid": base.trim(), "headRefOid": head.trim(),
+                "author": {"login": "me"}, "reviews": [], "reviewRequests": []
+            }),
+        );
+        let comment = json!({
+            "id": 101, "body": "mine", "path": "file.txt", "line": 1, "side": "RIGHT",
+            "commit_id": head.trim(), "user": {"login": "me"},
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        });
+        checkout.answer("comment.json", comment.clone());
+        checkout.answer("comments.json", json!([comment]));
+        let mut reply = comment;
+        reply["id"] = json!(102);
+        reply["in_reply_to_id"] = json!(101);
+        checkout.answer("reply.json", reply);
+        let threads = json!({
+            "nodes": [{
+                "id": "thread", "isResolved": false,
+                "comments": {
+                    "nodes": [{"fullDatabaseId": "101"}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }
+            }],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        checkout.answer(
+            "threads.json",
+            json!({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}),
+        );
+        let added = checkout.review(&[
+            "comment",
+            "new",
+            "-t",
+            "main...feature",
+            "--file",
+            "file.txt",
+            "--new-line",
+            "1",
+            "--body",
+            "mine",
+        ]);
+        assert!(added.status.success(), "{added:?}");
+        checkout
+    }
+
+    fn answer(&self, name: &str, value: Value) {
+        fs::write(self.dir.join("gh").join(name), value.to_string()).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(self.dir.join("repo"))
+            .args(["-c", "user.name=Review Test"])
+            .args(["-c", "user.email=review@example.test"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn commit(&self, line: &str) {
+        fs::write(self.dir.join("repo/file.txt"), format!("{line}\n")).unwrap();
+        self.git(&["add", "file.txt"]);
+        self.git(&["commit", "-qm", line]);
+    }
+
+    fn review(&self, args: &[&str]) -> Output {
+        let path = std::env::var("PATH").unwrap();
+        Command::new(env!("CARGO_BIN_EXE_oy"))
+            .current_dir(self.dir.join("repo"))
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
+            .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .args(["--review-dir", self.dir.join("reviews").to_str().unwrap()])
+            .arg("review")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap()
+    }
+
+    /// Runs a sync that must succeed or fail as given, and returns its JSON.
+    fn sync(&self, action: &str, success: bool) -> Value {
+        let output = self.review(&[action]);
+        assert_eq!(output.status.success(), success, "{output:?}");
+        assert_eq!(output.stderr.is_empty(), success, "{output:?}");
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(value["ok"], success, "{value}");
+        value
+    }
+
+    fn posted(&self) -> usize {
+        fs::read_to_string(self.dir.join("gh/posted")).map_or(0, |posted| posted.lines().count())
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        let workspace = fs::read_dir(self.dir.join("reviews")).unwrap().next();
+        workspace.unwrap().unwrap().path().join(name)
+    }
+
+    fn open(&self, name: &str) -> Connection {
+        Connection::open(self.path(name)).unwrap()
+    }
+
+    /// Makes the database refuse the rows that match, as a lock or a full disk would.
+    fn refuse_saves(&self, table_and_condition: &str) {
+        self.open("review.db")
+            .execute_batch(&format!(
+                "CREATE TRIGGER refuse BEFORE INSERT ON {table_and_condition}
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END"
+            ))
+            .unwrap();
+    }
+
+    fn allow_saves(&self) {
+        self.open("review.db")
+            .execute_batch("DROP TRIGGER refuse")
+            .unwrap();
+    }
+}
+
+#[test]
+fn push_posts_nothing_when_the_review_cannot_be_saved() {
+    let checkout = Checkout::new();
+    checkout.refuse_saves("reviews");
+    assert_eq!(checkout.sync("push", false)["created"], 0);
+    assert_eq!(checkout.posted(), 0);
+
+    checkout.allow_saves();
+    assert_eq!(checkout.sync("push", true)["created"], 1);
+    assert_eq!(checkout.posted(), 1);
+}
+
+#[test]
+fn sync_reports_a_save_that_failed_after_posting_and_does_not_post_again() {
+    let checkout = Checkout::new();
+    checkout.refuse_saves("comments WHEN json_extract(NEW.comment_json, '$.provider') IS NOT NULL");
+    assert_eq!(checkout.sync("push", false)["created"], 1);
+    checkout.sync("pull", false);
+
+    checkout.allow_saves();
+    checkout.sync("pull", true);
+    assert_eq!(checkout.sync("push", true)["created"], 0);
+    assert_eq!(checkout.posted(), 1);
+    let status: Value = serde_json::from_slice(&checkout.review(&["status"]).stdout).unwrap();
+    assert_eq!(status["commentCount"], 1, "{status}");
+}
+
+#[test]
+fn push_does_not_repeat_a_comment_whose_answer_was_lost() {
+    let checkout = Checkout::new();
+    fs::write(checkout.dir.join("gh/lose-answer"), "").unwrap();
+    checkout.sync("push", true);
+    fs::remove_file(checkout.dir.join("gh/lose-answer")).unwrap();
+
+    let retry = checkout.sync("push", true);
+    assert_eq!(checkout.posted(), 1);
+    let warning = retry["warnings"][0].as_str().unwrap();
+    assert!(warning.contains("uncertain publication outcome"), "{retry}");
+}
+
+#[test]
+fn push_keeps_the_link_when_the_journal_cannot_store_it() {
+    let checkout = Checkout::new();
+    checkout
+        .open("provider-sync.db")
+        .execute_batch(
+            "CREATE TABLE mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);
+             CREATE TRIGGER refuse BEFORE UPDATE ON mutations
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .unwrap();
+    assert_eq!(checkout.sync("push", true)["created"], 1);
+    let retry = checkout.sync("push", true);
+    assert_eq!(retry["warnings"], json!([]));
+    assert_eq!(checkout.posted(), 1);
+}
+
+#[test]
+fn a_recovered_reply_stays_in_its_thread() {
+    let checkout = Checkout::new();
+    checkout.sync("pull", true);
+    // The command line cannot reply in this review yet. The TUI saves a reply like this.
+    checkout
+        .open("review.db")
+        .execute_batch(
+            "INSERT INTO comments SELECT review_key, 9, json_set(comment_json,
+                 '$.id', 9, '$.localKey', 'reply', '$.provider.commentId', '',
+                 '$.provider.inReplyToId', '101', '$.provider.syncState', 'dirty'), updated_at
+             FROM comments WHERE json_extract(comment_json, '$.provider.commentId') = '101'",
+        )
+        .unwrap();
+    checkout.refuse_saves(
+        "comments WHEN json_extract(NEW.comment_json, '$.provider.commentId') = '102'",
+    );
+    checkout.sync("push", false);
+    checkout.allow_saves();
+    checkout.sync("push", true);
+
+    let thread: Option<String> = checkout
+        .open("review.db")
+        .query_row(
+            "SELECT json_extract(comment_json, '$.provider.threadId') FROM comments
+             WHERE json_extract(comment_json, '$.provider.commentId') = '102'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(thread.as_deref(), Some("thread"));
+}
+
+#[test]
+fn sync_treats_a_journal_without_its_table_as_empty() {
+    let checkout = Checkout::new();
+    fs::write(checkout.path("provider-sync.db"), "").unwrap();
+    checkout.sync("pull", true);
+    assert_eq!(checkout.sync("push", true)["created"], 1);
+
+    fs::write(
+        checkout.path("provider-sync.db"),
+        "not a database".repeat(100),
+    )
+    .unwrap();
+    assert!(!checkout.review(&["pull"]).status.success());
+}
+
+#[test]
+fn an_unreadable_journal_entry_holds_only_its_own_comment() {
+    let read = |checkout: &Checkout| -> Vec<(String, String, Option<String>)> {
+        let journal = checkout.open("provider-sync.db");
+        let mut rows = journal
+            .prepare("SELECT operation_key, submitted, receipt FROM mutations")
+            .unwrap();
+        let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)));
+        rows.unwrap().map(Result::unwrap).collect()
+    };
+    for damage in [
+        "receipt = substr(receipt, 1, 20)",
+        "submitted = substr(submitted, 1, 60)",
+        "operation_key = substr(operation_key, 1, 10)",
+        "operation_key = 'x' || operation_key, submitted = 'x'",
+        "operation_key = operation_key || ' ', receipt = substr(receipt, 1, 20)",
+        "operation_key = replace(operation_key, 'create', 'creatd'), receipt = NULL",
+        "operation_key = replace(operation_key, '\",\"create', 'x\",\"create'), receipt = NULL",
+        "submitted = json_set(submitted, '$.localKey', 'x'), receipt = NULL",
+    ] {
+        let checkout = Checkout::new();
+        checkout
+            .refuse_saves("comments WHEN json_extract(NEW.comment_json, '$.provider') IS NOT NULL");
+        checkout.sync("push", false);
+        checkout.allow_saves();
+        checkout
+            .open("provider-sync.db")
+            .execute_batch(&format!("UPDATE mutations SET {damage}"))
+            .unwrap();
+        let entries = read(&checkout);
+
+        for action in ["push", "pull"] {
+            let output = checkout.review(&[action]);
+            assert!(output.status.success(), "{damage}: {output:?}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(stderr.matches("1 entry in the push journal").count(), 1);
+            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            if action == "push" {
+                let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+                let warning = value["warnings"][0].as_str().unwrap();
+                assert!(warning.contains("uncertain publication outcome"), "{value}");
+            }
+            assert_eq!(checkout.posted(), 1, "{damage}");
+        }
+        assert_eq!(read(&checkout), entries);
+    }
+
+    let checkout = Checkout::new();
+    checkout
+        .open("provider-sync.db")
+        .execute_batch(
+            "CREATE TABLE mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);
+             INSERT INTO mutations VALUES ('x', 'x', 'x'), ('y', 'y', NULL);",
+        )
+        .unwrap();
+    let output = checkout.review(&["push"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("2 entries in the push journal"));
+    assert_eq!(checkout.posted(), 1);
+}

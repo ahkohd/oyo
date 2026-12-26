@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -30,8 +31,125 @@ impl std::error::Error for WriteFailure {}
 pub(crate) struct RemoteReviewContext {
     snapshot: Value,
     target: crate::remote::RemoteTarget,
-    journal: Option<std::path::PathBuf>,
+    journal: Option<PathBuf>,
     generation: u64,
+}
+
+/// Records what was sent to the provider, next to the review database.
+pub(crate) fn push_journal(app: &App) -> Option<PathBuf> {
+    app.review_paths()
+        .db_file
+        .map(|path| path.with_file_name("provider-sync.db"))
+}
+
+/// `None` for a journal value that this version cannot decode. An SQLite error is still an error.
+fn decode<T: serde::de::DeserializeOwned>(value: rusqlite::types::ValueRef) -> Option<T> {
+    match value {
+        rusqlite::types::ValueRef::Text(json) => serde_json::from_slice(json).ok(),
+        _ => None,
+    }
+}
+
+struct JournalEntry {
+    target: String,
+    submitted: ReviewComment,
+    receipt: Option<ReviewProviderComment>,
+}
+
+/// `None` for a damaged entry: a part cannot be decoded, or the parts do not agree.
+fn journal_entry(row: &rusqlite::Row) -> rusqlite::Result<Option<JournalEntry>> {
+    let key: Option<(String, String, String)> = decode(row.get_ref("operation_key")?);
+    let submitted: Option<ReviewComment> = decode(row.get_ref("submitted")?);
+    let (Some((target, local_key, operation)), Some(submitted)) = (key, submitted) else {
+        return Ok(None);
+    };
+    let receipt = match row.get_ref("receipt")? {
+        rusqlite::types::ValueRef::Null => None,
+        receipt => match decode(receipt) {
+            Some(receipt) => Some(receipt),
+            None => return Ok(None),
+        },
+    };
+    let agrees =
+        submitted.local_key == local_key && matches!(operation.as_str(), "create" | "reply");
+    Ok(agrees.then_some(JournalEntry {
+        target,
+        submitted,
+        receipt,
+    }))
+}
+
+/// The comments that were posted to `target`, and the number of damaged entries.
+fn read_journal(
+    app: &App,
+    target: &str,
+) -> Result<(Vec<(ReviewComment, ReviewProviderComment)>, usize)> {
+    let (mut receipts, mut unreadable) = (Vec::new(), 0);
+    let Some(path) = push_journal(app).filter(|path| path.exists()) else {
+        return Ok((receipts, unreadable));
+    };
+    let conn = rusqlite::Connection::open(path)?;
+    // Oyo may have stopped between creating the file and the table.
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mutations')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok((receipts, unreadable));
+    }
+    let mut stmt = conn.prepare("SELECT operation_key, submitted, receipt FROM mutations")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        match journal_entry(row)? {
+            Some(entry) if entry.target == target => {
+                receipts.extend(entry.receipt.map(|receipt| (entry.submitted, receipt)));
+            }
+            Some(_) => {}
+            None => unreadable += 1,
+        }
+    }
+    Ok((receipts, unreadable))
+}
+
+/// Links comments that were posted to `target` before the review could be saved.
+/// Skips entries that it cannot read: they must not block every later sync.
+pub(crate) fn recover_receipts(app: &mut App, target: &str) -> Result<()> {
+    let (receipts, unreadable) = read_journal(app, target)?;
+    for (submitted, provider) in receipts {
+        app.apply_review_comment_receipt(&submitted, provider);
+    }
+    app.note_unreadable_journal_entries(unreadable);
+    Ok(())
+}
+
+/// For a push that did not recover receipts first. The push itself reports a journal error.
+pub(crate) fn note_unreadable_entries(app: &mut App, target: &str) {
+    if let Ok((_, unreadable)) = read_journal(app, target) {
+        app.note_unreadable_journal_entries(unreadable);
+    }
+}
+
+/// Whether another entry shows that this comment may already be posted to `target`.
+/// A damaged entry counts if it still names the comment anywhere.
+fn may_be_posted(
+    conn: &rusqlite::Connection,
+    target: &str,
+    local_key: &str,
+) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(
+        "SELECT operation_key, submitted, receipt FROM mutations
+         WHERE instr(operation_key, ?1) OR instr(submitted, ?1)",
+    )?;
+    let mut rows = stmt.query([local_key])?;
+    while let Some(row) = rows.next()? {
+        if journal_entry(row)?
+            .is_none_or(|entry| entry.target == target && entry.submitted.local_key == local_key)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl RemoteReviewContext {
@@ -64,14 +182,10 @@ impl RemoteReviewContext {
         if !matches!(target.kind, crate::remote::RemoteTargetKind::Review(_)) {
             bail!("Provider sync requires a review URL. Commit and comparison URLs have no review identity.");
         }
-        let journal = app
-            .review_paths()
-            .db_file
-            .map(|path| path.with_file_name("provider-sync.db"));
         Ok(Self {
             snapshot,
             target,
-            journal,
+            journal: push_journal(app),
             generation: app.remote_sync_generation(),
         })
     }
@@ -82,31 +196,7 @@ impl RemoteReviewContext {
     }
 
     pub(crate) fn recover_receipts(&self, app: &mut App) -> Result<()> {
-        let Some(path) = self.journal.as_ref().filter(|path| path.exists()) else {
-            return Ok(());
-        };
-        let conn = rusqlite::Connection::open(path)?;
-        let mut stmt = conn.prepare(
-            "SELECT operation_key, submitted, receipt FROM mutations WHERE receipt IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (key, submitted, receipt) = row?;
-            let key: Value = serde_json::from_str(&key)?;
-            if key[0].as_str() != Some(self.target.canonical_url().as_str()) {
-                continue;
-            }
-            let submitted = serde_json::from_str(&submitted)?;
-            let provider = serde_json::from_str(&receipt)?;
-            app.apply_review_comment_receipt(&submitted, provider);
-        }
-        Ok(())
+        recover_receipts(app, &self.target.canonical_url())
     }
 
     fn provider_pr(&self) -> Result<ProviderPr> {
@@ -213,73 +303,99 @@ pub(crate) fn saved_draft(
     Ok(drafts.into_iter().flatten().next())
 }
 
-struct ReviewedPushOps<'a> {
+pub(crate) struct JournaledPushOps<'a> {
     inner: Box<dyn ReviewProviderPushOps + 'a>,
-    context: &'a RemoteReviewContext,
-    canceled: &'a AtomicBool,
+    /// `None` only without persistent review storage.
+    journal: Option<PathBuf>,
+    target: String,
+    /// Set for a review URL, where each write needs the revision that was reviewed.
+    reviewed: Option<(&'a RemoteReviewContext, &'a AtomicBool)>,
     selected: Option<ReviewComment>,
 }
 
-impl ReviewedPushOps<'_> {
+impl<'a> JournaledPushOps<'a> {
+    pub(crate) fn for_checkout(
+        inner: Box<dyn ReviewProviderPushOps + 'a>,
+        pr: &ProviderPr,
+        journal: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            inner,
+            journal,
+            target: pr.url.clone(),
+            reviewed: None,
+            selected: None,
+        }
+    }
+
+    fn verify_revision(&self) -> Result<()> {
+        self.reviewed.map_or(Ok(()), |(context, canceled)| {
+            context.verify_revision(canceled)
+        })
+    }
+
     fn mutate(
         &mut self,
         operation: &str,
         execute: impl FnOnce(&mut dyn ReviewProviderPushOps) -> Result<ReviewProviderComment>,
     ) -> Result<ReviewProviderComment> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
         let comment = self
             .selected
             .as_ref()
             .ok_or_else(|| anyhow!("Missing pending operation"))?;
-        let path = self
-            .context
-            .journal
-            .as_ref()
-            .ok_or_else(|| anyhow!("Publishing requires persistent review storage"))?;
+        let Some(path) = self.journal.as_ref() else {
+            if self.reviewed.is_some() {
+                bail!("Publishing requires persistent review storage");
+            }
+            return execute(self.inner.as_mut());
+        };
         let conn = rusqlite::Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);",
         )?;
         let create = matches!(operation, "create" | "reply");
-        let key = serde_json::to_string(&(
-            self.context.target.canonical_url(),
-            &comment.local_key,
-            operation,
-        ))?;
+        let key = serde_json::to_string(&(&self.target, &comment.local_key, operation))?;
         use rusqlite::OptionalExtension;
-        let receipt: Option<(String, Option<String>)> = conn
+        let entry = conn
             .query_row(
-                "SELECT submitted, receipt FROM mutations WHERE operation_key = ?1",
+                "SELECT operation_key, submitted, receipt FROM mutations WHERE operation_key = ?1",
                 [&key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                journal_entry,
             )
-            .optional()?;
-        if let Some((submitted, receipt)) = receipt {
-            return match receipt {
-                Some(receipt) => {
-                    let provider = serde_json::from_str(&receipt)?;
-                    let submitted: ReviewComment = serde_json::from_str(&submitted)?;
-                    if submitted.body == comment.body {
-                        Ok(provider)
-                    } else {
-                        self.inner.update(&provider, &comment.body)
-                    }
-                },
-                None => Err(anyhow!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id)),
+            .optional()?
+            .flatten();
+        if let Some(JournalEntry {
+            submitted,
+            receipt: Some(provider),
+            ..
+        }) = entry
+        {
+            return if submitted.body == comment.body {
+                Ok(provider)
+            } else {
+                self.inner.update(&provider, &comment.body)
             };
         }
-        let review_db = rusqlite::Connection::open_with_flags(
-            path.with_file_name("review.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let saved = saved_draft(&review_db, &comment.local_key)?
-            .ok_or_else(|| anyhow!("Draft identity was not saved. Check review storage and save the draft before pushing."))?;
-        if saved.deleted
-            || saved.body != comment.body
-            || saved.pending_snapshot != comment.pending_snapshot
-        {
-            bail!("The saved draft changed during publication. Check the draft and push again.");
+        if may_be_posted(&conn, &self.target, &comment.local_key)? {
+            bail!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id);
+        }
+        if self.reviewed.is_some() {
+            let review_db = rusqlite::Connection::open_with_flags(
+                path.with_file_name("review.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            let saved = saved_draft(&review_db, &comment.local_key)?
+                .ok_or_else(|| anyhow!("Draft identity was not saved. Check review storage and save the draft before pushing."))?;
+            if saved.deleted
+                || saved.body != comment.body
+                || saved.pending_snapshot != comment.pending_snapshot
+            {
+                bail!(
+                    "The saved draft changed during publication. Check the draft and push again."
+                );
+            }
         }
         conn.execute(
             "INSERT INTO mutations (operation_key, submitted, receipt) VALUES (?1, ?2, NULL)",
@@ -287,10 +403,12 @@ impl ReviewedPushOps<'_> {
         )?;
         match execute(self.inner.as_mut()) {
             Ok(provider) => {
-                conn.execute(
+                // The comment is posted even if this fails. The review still gets its link,
+                // and an entry without a receipt is never posted again.
+                let _ = conn.execute(
                     "UPDATE mutations SET receipt = ?2 WHERE operation_key = ?1",
                     rusqlite::params![key, serde_json::to_string(&provider)?],
-                )?;
+                );
                 Ok(provider)
             }
             Err(error) => {
@@ -318,7 +436,7 @@ impl ReviewedPushOps<'_> {
     }
 }
 
-impl ReviewProviderPushOps for ReviewedPushOps<'_> {
+impl ReviewProviderPushOps for JournaledPushOps<'_> {
     fn select_comment(&mut self, comment: &ReviewComment) {
         self.selected = Some(comment.clone());
     }
@@ -333,22 +451,26 @@ impl ReviewProviderPushOps for ReviewedPushOps<'_> {
         provider: &ReviewProviderComment,
         body: &str,
     ) -> Result<ReviewProviderComment> {
-        self.mutate("reply", |inner| inner.create_reply(provider, body))
+        self.mutate("reply", |inner| {
+            let mut answer = inner.create_reply(provider, body)?;
+            crate::keep_thread_link(&mut answer, provider);
+            Ok(answer)
+        })
     }
     fn update(
         &mut self,
         provider: &ReviewProviderComment,
         body: &str,
     ) -> Result<ReviewProviderComment> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
         self.inner.update(provider, body)
     }
     fn delete(&mut self, provider: &ReviewProviderComment) -> Result<()> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
         self.inner.delete(provider)
     }
     fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
         self.inner.set_thread_resolved(thread_id, resolved)
     }
 }
@@ -392,10 +514,11 @@ pub(crate) fn spawn(
                 }
                 context.verify_revision(&canceled)?;
                 context.verify_new_comments(&comments)?;
-                let mut ops = ReviewedPushOps {
+                let mut ops = JournaledPushOps {
                     inner: provider_adapter(pr.provider)?.push_ops(&pr, &user),
-                    context: &context,
-                    canceled: &canceled,
+                    journal: context.journal.clone(),
+                    target: context.target.canonical_url(),
+                    reviewed: Some((&context, &canceled)),
                     selected: None,
                 };
                 let outcome =
@@ -420,6 +543,10 @@ pub(crate) fn spawn(
     worker
 }
 
+fn push_output(stats: crate::ReviewPushStats) -> Value {
+    serde_json::json!({"ok": stats.warnings.is_empty() && stats.save_error.is_none(), "created": stats.created, "updated": stats.updated, "deleted": stats.deleted, "threadsUpdated": stats.threads_updated, "warnings": stats.warnings, "saveError": stats.save_error})
+}
+
 pub(crate) fn run_cli(
     action: ReviewSyncAction,
     url: &str,
@@ -431,24 +558,31 @@ pub(crate) fn run_cli(
     crate::print_review_notices(&mut app);
     let context = RemoteReviewContext::from_app(&app)?;
     context.recover_receipts(&mut app)?;
-    let worker = spawn(action, context, app.review_comments_for_sync());
-    let result = worker
-        .rx
-        .recv()
-        .map_err(|_| anyhow!("Review sync worker stopped"))??;
-    let output = match result {
-        ReviewSyncWorkerResult::Pull { data, .. } => {
-            let pr = data.pr().clone();
-            app.set_review_pull_request_target(Some(crate::review_pull_request_target(&pr)));
-            crate::set_review_pr_target_metadata(&mut app, &pr);
-            let stats = crate::apply_provider_comments_to_app(&mut app, *data)?;
-            serde_json::json!({"ok": true, "pulled": stats.pulled, "skipped": stats.skipped})
-        }
-        ReviewSyncWorkerResult::Push { outcome, .. } => {
-            let stats = crate::apply_push_outcome_to_app(&mut app, outcome);
-            serde_json::json!({"ok": stats.warnings.is_empty(), "created": stats.created, "updated": stats.updated, "deleted": stats.deleted, "threadsUpdated": stats.threads_updated, "warnings": stats.warnings})
-        }
+    crate::print_review_notices(&mut app);
+    let comments = match action {
+        ReviewSyncAction::Push => app.review_comments_for_sync(),
+        ReviewSyncAction::Pull | ReviewSyncAction::Sync => Ok(Vec::new()),
     };
+    let output = match comments {
+        Err(error) => push_output(crate::unsaved_push_stats(&error)),
+        Ok(comments) => match spawn(action, context, comments)
+            .rx
+            .recv()
+            .map_err(|_| anyhow!("Review sync worker stopped"))??
+        {
+            ReviewSyncWorkerResult::Pull { data, .. } => {
+                let pr = data.pr().clone();
+                app.set_review_pull_request_target(Some(crate::review_pull_request_target(&pr)));
+                crate::set_review_pr_target_metadata(&mut app, &pr);
+                let stats = crate::save_pulled_comments(&mut app, *data)?;
+                serde_json::json!({"ok": stats.save_error.is_none(), "pulled": stats.pulled, "skipped": stats.skipped, "saveError": stats.save_error})
+            }
+            ReviewSyncWorkerResult::Push { outcome, .. } => {
+                push_output(crate::save_push_outcome(&mut app, outcome))
+            }
+        },
+    };
+    crate::print_review_notices(&mut app);
     if json {
         println!(
             "{}",
@@ -461,6 +595,12 @@ pub(crate) fn run_cli(
             "Pushed {} created, {} updated and {} deleted comments; {} thread updates.",
             output["created"], output["updated"], output["deleted"], output["threadsUpdated"]
         );
+    }
+    if let Some(error) = output["saveError"].as_str() {
+        for warning in output["warnings"].as_array().into_iter().flatten() {
+            eprintln!("Warning: {}", warning.as_str().unwrap_or_default());
+        }
+        bail!("{error}");
     }
     if output["ok"] == false {
         bail!(

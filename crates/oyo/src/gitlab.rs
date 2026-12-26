@@ -446,12 +446,9 @@ fn create_positioned_discussion(
         project_path(pr),
         pr.number
     );
-    let discussion: GlDiscussion = glab_api_json(
-        &pr.host,
-        "POST",
-        &endpoint,
-        positioned_discussion_body(pr, comment)?,
-    )?;
+    let body = positioned_discussion_body(pr, comment)
+        .map_err(crate::remote_sync::WriteFailure::NotAttempted)?;
+    let discussion: GlDiscussion = glab_api_json(&pr.host, "POST", &endpoint, body)?;
     let note = ensure_positioned_discussion(&discussion)?;
     let discussion_id = discussion.id.clone();
     let thread_resolved = note.resolved.or(discussion.resolved).or(Some(false));
