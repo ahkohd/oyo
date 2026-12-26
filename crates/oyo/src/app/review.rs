@@ -2031,50 +2031,61 @@ impl App {
         let Some(fingerprint) = self.review_file_fingerprint(file_index) else {
             return false;
         };
+        let was_reviewed = self.reviewed_files.get(&file_path) == Some(&fingerprint);
+        let new_fingerprint = (!was_reviewed).then_some(fingerprint.as_str());
+        if let Err(error) = self.persist_reviewed_file(&file_path, new_fingerprint) {
+            self.notify(ToastEvent::SelectionActionFailed(format!(
+                "Unable to change reviewed status for {file_path}: {error:#}"
+            )));
+            return false;
+        }
         self.cache_remote_review_fingerprint(file_index, fingerprint.clone());
-        if self.reviewed_files.get(&file_path) == Some(&fingerprint) {
+        if was_reviewed {
             self.reviewed_files.remove(&file_path);
-            self.persist_reviewed_file(&file_path, None);
         } else {
-            self.reviewed_files
-                .insert(file_path.clone(), fingerprint.clone());
-            self.persist_reviewed_file(&file_path, Some(&fingerprint));
+            self.reviewed_files.insert(file_path, fingerprint);
             self.forget_selection_opened_on_purpose();
             self.move_selection_off_hidden_reviewed_file();
         }
         true
     }
 
-    fn persist_reviewed_file(&mut self, file_path: &str, fingerprint: Option<&str>) {
+    fn persist_reviewed_file(
+        &mut self,
+        file_path: &str,
+        fingerprint: Option<&str>,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
         if !self.review_mode || !self.review_persist_enabled {
-            return;
+            return Ok(());
         }
-        self.persist_review_session();
-        let Some(path) = self.review_db_path.clone() else {
-            return;
-        };
-        let Ok(conn) = Self::review_db(&path) else {
-            return;
-        };
-        let review_key = self.review_db_key().to_string();
-        let result = if let Some(fingerprint) = fingerprint {
+        self.save_review_for_switch()?;
+        let path = self
+            .review_db_path
+            .as_deref()
+            .context("Review storage is unavailable")?;
+        let conn = Self::review_db(path).context("open review database")?;
+        let review_key = self.review_db_key();
+        if let Some(fingerprint) = fingerprint {
             conn.execute(
                 "INSERT INTO reviewed_files (review_key, file_path, diff_fingerprint)
                  VALUES (?1, ?2, ?3)
                  ON CONFLICT(review_key, file_path) DO UPDATE SET
                     diff_fingerprint = excluded.diff_fingerprint",
-                params![&review_key, file_path, fingerprint],
+                params![review_key, file_path, fingerprint],
             )
+            .context("write reviewed file")?;
         } else {
             conn.execute(
                 "DELETE FROM reviewed_files WHERE review_key = ?1 AND file_path = ?2",
-                params![&review_key, file_path],
+                params![review_key, file_path],
             )
-        };
-        if result.is_ok() {
-            self.review_db_stamp = review_db_stamp(&path);
-            self.last_review_db_check = Instant::now();
+            .context("delete reviewed file")?;
         }
+        self.review_db_stamp = review_db_stamp(path);
+        self.last_review_db_check = Instant::now();
+        Ok(())
     }
 
     pub fn set_review_persist_enabled(&mut self, enabled: bool) {
@@ -13798,6 +13809,99 @@ mod tests {
         assert!(!unreviewed.file_is_reviewed(0));
 
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reviewed_file_failed_insert_and_delete_preserve_queue_until_retry() {
+        let base = temp_path("reviewed-file-write-error");
+        let mut app = persistent_test_app(&base);
+        app.set_incremental_review_default(true);
+        app.enable_review_mode();
+        let db = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+
+        for (operation, was_reviewed) in [("INSERT", false), ("DELETE", true)] {
+            db.execute_batch(&format!(
+                "CREATE TRIGGER reject_reviewed_file BEFORE {operation} ON reviewed_files
+                 BEGIN SELECT RAISE(ABORT, 'injected reviewed-file {operation} failure'); END;"
+            ))
+            .unwrap();
+            let selected = app.multi_diff.selected_index;
+            assert_eq!(app.file_is_reviewed(0), was_reviewed);
+            assert!(
+                !app.toggle_current_file_reviewed(),
+                "{operation} should fail"
+            );
+            assert_eq!(app.file_is_reviewed(0), was_reviewed);
+            assert_eq!(app.file_hidden_as_reviewed(0), was_reviewed);
+            assert_eq!(app.multi_diff.selected_index, selected);
+            let message = app.toast_engine.current_message().unwrap();
+            assert!(
+                message.contains(&format!("injected reviewed-file {operation} failure")),
+                "{message}"
+            );
+
+            db.execute_batch("DROP TRIGGER reject_reviewed_file")
+                .unwrap();
+            assert!(app.toggle_current_file_reviewed());
+            assert_eq!(app.file_hidden_as_reviewed(0), !was_reviewed);
+            let mut reopened = persistent_test_app(&base);
+            reopened.load_review_mode();
+            assert_eq!(reopened.file_is_reviewed(0), !was_reviewed);
+        }
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reviewed_file_can_toggle_without_persistence() {
+        let mut app = test_app();
+        assert!(app.review_db_path.is_none());
+        assert!(app.toggle_current_file_reviewed());
+        assert!(app.file_is_reviewed(0));
+        assert!(app.toggle_current_file_reviewed());
+        assert!(!app.file_is_reviewed(0));
+        assert_eq!(app.toast_engine.current_message(), None);
+    }
+
+    #[test]
+    fn reviewed_file_database_open_failure_preserves_state_until_retry() {
+        let base = temp_path("reviewed-file-open-error");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let path = app.review_db_path.replace(base.clone());
+
+        assert!(!app.toggle_current_file_reviewed());
+        assert!(!app.file_is_reviewed(0));
+        let message = app.toast_engine.current_message().unwrap();
+        assert!(message.contains("open review database"), "{message}");
+
+        app.review_db_path = path;
+        assert!(app.toggle_current_file_reviewed());
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert!(reopened.file_is_reviewed(0));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn reviewed_file_writer_contention_preserves_state_until_retry() {
+        let base = temp_path("reviewed-file-writer-contention");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let db = Connection::open(app.review_db_path.as_ref().unwrap()).unwrap();
+        db.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        assert!(!app.toggle_current_file_reviewed());
+        assert!(!app.file_is_reviewed(0));
+        let message = app.toast_engine.current_message().unwrap();
+        assert!(message.contains("database is locked"), "{message}");
+
+        db.execute_batch("ROLLBACK").unwrap();
+        assert!(app.toggle_current_file_reviewed());
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert!(reopened.file_is_reviewed(0));
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
