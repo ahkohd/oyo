@@ -3960,17 +3960,17 @@ fn print_review_notices(app: &mut App) {
     }
 }
 
-fn review_app_for_comment_target(
+fn review_app_for_existing_target(
     config: &config::Config,
     args: &Args,
     target: Option<&str>,
 ) -> Result<App> {
-    let mut app = find_review_app_for_comment_target(config, args, target)?;
+    let mut app = find_review_app_for_existing_target(config, args, target)?;
     print_review_notices(&mut app);
     Ok(app)
 }
 
-fn find_review_app_for_comment_target(
+fn find_review_app_for_existing_target(
     config: &config::Config,
     args: &Args,
     target: Option<&str>,
@@ -3978,35 +3978,7 @@ fn find_review_app_for_comment_target(
     let Some(target) = target else {
         return review_app_for_target(config, args, None, false);
     };
-    if target.starts_with("https://") {
-        return review_app_for_target(config, args, Some(target), false);
-    }
-    if let Some(fingerprint) = saved_review_fingerprint(config, args, target)? {
-        let remote = review_log_entries_for_scope(config, args)?
-            .into_iter()
-            .find(|entry| {
-                entry["diffFingerprint"].as_str() == Some(&fingerprint)
-                    && entry["target"]["vcs"].as_str() == Some("remote")
-            });
-        if let Some(entry) = remote {
-            let url = entry["target"]["label"]
-                .as_str()
-                .ok_or_else(|| anyhow!("Saved remote review has no target URL"))?;
-            let mut app = review_app_for_target(config, args, Some(url), false)?;
-            if !app.load_review_by_fingerprint(&fingerprint) {
-                anyhow::bail!("Could not load saved remote review {target}");
-            }
-            return Ok(app);
-        }
-    }
-    let mut app = review_app_for_target(config, args, None, false)?;
-    if target == "@" {
-        return review_app_for_target(config, args, Some("@"), false);
-    }
-    if is_jj_repo(&std::env::current_dir().unwrap_or_default())
-        && !target.contains("..")
-        && jj_bookmark_exists(target)
-    {
+    if target == "@" || target.starts_with("https://") {
         return review_app_for_target(config, args, Some(target), false);
     }
     if target.contains("..") {
@@ -4014,11 +3986,34 @@ fn find_review_app_for_comment_target(
         load_jj_revset_snapshots_for_read(&mut app, config, args, Some(target))?;
         return Ok(app);
     }
+    if jj_revset_resolves(target) {
+        return review_app_for_target(config, args, Some(target), false);
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     if oyo_core::git::is_git_repo(&cwd) && git_ref_input_mode(&cwd, target).is_some() {
         return review_app_for_target(config, args, Some(target), false);
     }
-    if let Some(fingerprint) = saved_review_fingerprint(config, args, target)? {
+    let fingerprint = saved_review_fingerprint(config, args, target)?;
+    if let Some(fingerprint) = &fingerprint {
+        let remote = review_log_entries_for_scope(config, args)?
+            .into_iter()
+            .find(|entry| {
+                entry["diffFingerprint"].as_str() == Some(fingerprint)
+                    && entry["target"]["vcs"].as_str() == Some("remote")
+            });
+        if let Some(entry) = remote {
+            let url = entry["target"]["label"]
+                .as_str()
+                .ok_or_else(|| anyhow!("Saved remote review has no target URL"))?;
+            let mut app = review_app_for_target(config, args, Some(url), false)?;
+            if !app.load_review_by_fingerprint(fingerprint) {
+                anyhow::bail!("Could not load saved remote review {target}");
+            }
+            return Ok(app);
+        }
+    }
+    let mut app = review_app_for_target(config, args, None, false)?;
+    if let Some(fingerprint) = fingerprint {
         if app.load_review_by_fingerprint(&fingerprint) {
             return Ok(app);
         }
@@ -6986,7 +6981,7 @@ fn handle_review_comment_command(
     match command {
         None => {
             let target = resolve_review_target(config, args, outer_target)?;
-            let app = review_app_for_comment_target(config, args, target.as_deref())?;
+            let app = review_app_for_existing_target(config, args, target.as_deref())?;
             print_review_comments(&app, default_json, filter)
         }
         Some(ReviewCommentCommand::New {
@@ -7061,7 +7056,7 @@ fn handle_review_comment_command(
             let explicit = combine_review_targets(&[outer_target, target.as_deref()])?;
             let (target, comment_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
-            let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
+            let mut app = review_app_for_existing_target(config, args, target.as_deref())?;
             if !app.edit_review_comment_from_cli(comment_id, body.clone())? {
                 anyhow::bail!("No comment matches id {comment_id}");
             }
@@ -7082,7 +7077,7 @@ fn handle_review_comment_command(
             let explicit = combine_review_targets(&[outer_target, target.as_deref()])?;
             let (target, parent_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
-            let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
+            let mut app = review_app_for_existing_target(config, args, target.as_deref())?;
             let id = app
                 .add_review_reply_from_cli(parent_id, body.clone())
                 .map_err(|error| anyhow!(error))?;
@@ -7103,7 +7098,7 @@ fn handle_review_comment_command(
             let explicit = combine_review_targets(&[outer_target, target.as_deref()])?;
             let (target, comment_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
-            let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
+            let mut app = review_app_for_existing_target(config, args, target.as_deref())?;
             let Some(deleted_ids) = app.review_comment_delete_ids(comment_id) else {
                 anyhow::bail!("No comment matches id {comment_id}");
             };
@@ -7140,7 +7135,7 @@ fn handle_review_comment_command(
             let explicit = combine_review_targets(&[outer_target, target.as_deref()])?;
             let (target, comment_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
-            let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
+            let mut app = review_app_for_existing_target(config, args, target.as_deref())?;
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
@@ -7163,7 +7158,7 @@ fn handle_review_comment_command(
             let explicit = combine_review_targets(&[outer_target, target.as_deref()])?;
             let (target, comment_id) = parse_comment_id_args(items, explicit.as_deref())?;
             let target = resolve_review_target(config, args, target.as_deref())?;
-            let mut app = review_app_for_comment_target(config, args, target.as_deref())?;
+            let mut app = review_app_for_existing_target(config, args, target.as_deref())?;
             if app.review_comment_is_reply_id(comment_id) {
                 anyhow::bail!("Replies can't be resolved - resolve the parent comment.");
             }
@@ -7413,9 +7408,7 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
         }) => {
             let explicit = combine_review_targets(&[revision.as_deref(), target.as_deref()])?;
             let target = resolve_review_target(config, args, explicit.as_deref())?;
-            let mut app = review_app_for_target(config, args, target.as_deref(), false)?;
-            load_jj_revset_snapshots_for_read(&mut app, config, args, target.as_deref())?;
-            print_review_notices(&mut app);
+            let app = review_app_for_existing_target(config, args, target.as_deref())?;
             let filter = ReviewCommentFilter {
                 unresolved: *unresolved,
                 outdated: review_outdated_filter(*outdated, *no_outdated),
