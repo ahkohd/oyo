@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 const FAKE_GH: &str = r#"#!/bin/sh
 cd "$FAKE_GH_DIR" || exit 98
 case "$*" in
+  "api graphql "*mutation*) cat resolved.json ;;
   "api graphql "*) cat threads.json ;;
   "api user "*) echo '{"login":"me"}' ;;
   "api repos/owner/repo "*) echo '{"full_name":"owner/repo"}' ;;
@@ -29,6 +30,8 @@ case "$*" in
       *'"body":"invalid"'*) echo 'gh: Invalid input (HTTP 422)' >&2; exit 1 ;;
     esac
     printf '%s\n' "$body" >> posted
+    if [ -n "$GH_DEBUG$DEBUG" ]; then echo '> {"body":"see (HTTP 413)"}' >&2; fi
+    if [ -e refuse ]; then cat refuse >&2; exit 1; fi
     if [ -e lose-answer ]; then
       echo 'error connecting to api.github.com' >&2
       exit 1
@@ -163,6 +166,8 @@ impl Checkout {
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
             .env("PATH", format!("{}:{path}", self.dir.join("bin").display()))
             .env("FAKE_GH_DIR", self.dir.join("gh"))
+            .env("GH_DEBUG", "api")
+            .env("DEBUG", "api")
             .args(["--review-dir", self.dir.join("reviews").to_str().unwrap()])
             .arg("review")
             .args(args)
@@ -302,13 +307,96 @@ fn pull_counts_only_saved_comments_and_retries_without_duplicates() {
 fn push_does_not_repeat_a_comment_whose_answer_was_lost() {
     let checkout = Checkout::new();
     fs::write(checkout.dir.join("gh/lose-answer"), "").unwrap();
-    checkout.sync("push", true);
+    checkout.sync("push", false);
     fs::remove_file(checkout.dir.join("gh/lose-answer")).unwrap();
 
-    let retry = checkout.sync("push", true);
+    let retry = checkout.sync("push", false);
     assert_eq!(checkout.posted(), 1);
     let warning = retry["warnings"][0].as_str().unwrap();
     assert!(warning.contains("uncertain publication outcome"), "{retry}");
+}
+
+#[test]
+fn only_a_clear_rejection_allows_a_second_post() {
+    for (answer, rejected) in [
+        ("gh: Not Found (HTTP 404)", true),
+        ("gh: HTTP 403", true),
+        ("glab: HTTP 404\nglab: Rate limit resets in 5 minutes.", true),
+        ("HTTP 409: Conflict (https://api.github.com/notes/500)", true),
+        (
+            "gh: Resource protected by SSO (HTTP 403)\ngh: This API operation needs a scope.\nAuthorize in your web browser: https://github.com/orgs/o/sso",
+            true,
+        ),
+        ("failed to start pager\ngh: Invalid\n\"HTTP 500\" (HTTP 422)", true),
+        ("curl: (22) The requested URL returned error: 429", true),
+        ("gh: Request Timeout (HTTP 408)", false),
+        ("curl: (22) The requested URL returned error: 408", false),
+        ("gh: Too Early (HTTP 425)", false),
+        ("glab: HTTP 499", false),
+        ("gh: HTTP 502", false),
+        ("gh: Cannot save \"see (HTTP 403)\" (HTTP 500)", false),
+        ("Post \"https://host/HTTP 403/notes/404\": EOF", false),
+        ("error connecting while sending \"HTTP 403\"", false),
+    ] {
+        let checkout = Checkout::new();
+        let refuse = checkout.dir.join("gh/refuse");
+        fs::write(&refuse, answer).unwrap();
+        assert_eq!(checkout.sync("push", false)["created"], 0, "{answer}");
+        fs::remove_file(refuse).unwrap();
+        checkout.sync("push", rejected);
+        assert_eq!(checkout.posted(), 1 + usize::from(rejected), "{answer}");
+    }
+}
+
+#[test]
+fn push_fails_when_a_thread_was_not_resolved() {
+    let checkout = Checkout::new();
+    checkout.sync("push", true);
+    checkout.sync("pull", true);
+    // The command line cannot resolve a thread in this review yet. The TUI saves it like this.
+    let resolved = checkout
+        .open("review.db")
+        .execute(
+            "UPDATE comments SET comment_json = json_set(comment_json, '$.resolved', json('true'))
+             WHERE json_extract(comment_json, '$.provider.threadId') = 'thread'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(resolved, 1);
+    checkout.answer(
+        "resolved.json",
+        json!({"data": null, "errors": [{"type": "FORBIDDEN", "message": "not accessible"}]}),
+    );
+    let failed = checkout.sync("push", false);
+    assert_eq!(failed["threadsUpdated"], 0, "{failed}");
+    assert_eq!(failed["skipped"], 1, "{failed}");
+}
+
+#[test]
+fn the_publication_lock_is_reported_when_it_stops_a_sync() {
+    let checkout = Checkout::new();
+    checkout.sync("pull", true);
+    let lock = fs::read_dir(checkout.path(""))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "lock")
+        })
+        .unwrap();
+
+    let held = fs::File::open(&lock).unwrap();
+    held.try_lock().unwrap();
+    assert_eq!(checkout.sync("push", false)["created"], 0);
+    assert_eq!(checkout.posted(), 0);
+    drop(held);
+    assert_eq!(checkout.sync("push", true)["created"], 1);
+
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    let failed = checkout.sync("pull", false);
+    assert_eq!(failed["pulled"], 0);
+    assert!(failed["saveError"].is_string(), "{failed}");
 }
 
 #[test]
@@ -424,10 +512,11 @@ fn an_unreadable_journal_entry_holds_only_its_own_comment() {
 
         for action in ["push", "pull"] {
             let output = checkout.review(&[action]);
-            assert!(output.status.success(), "{damage}: {output:?}");
+            let held = action == "push";
+            assert_eq!(output.status.success(), !held, "{damage}: {output:?}");
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(stderr.matches("1 entry in the push journal").count(), 1);
-            assert_eq!(stderr.lines().count(), 1, "{stderr}");
+            assert_eq!(stderr.lines().count(), 1 + usize::from(held), "{stderr}");
             if action == "push" {
                 let value: Value = serde_json::from_slice(&output.stdout).unwrap();
                 let warning = value["warnings"][0].as_str().unwrap();

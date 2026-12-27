@@ -456,11 +456,13 @@ If Oyo cannot save the review, `pull` and `push` print the reason and exit with 
 
 If a pull stops partway through, `pulled` counts only comments saved before the failure. Fix the storage problem and pull again. TUI Sync stops before pushing if a pull cannot be saved.
 
-If the provider rejects a write, `push` exits with an error and sets `ok` to `false`. Check the warnings for the rejected comments. Successful posts stay linked. Correct the rejected drafts and push again.
+If a change was not sent, or may not have arrived, `push` exits with an error and sets `ok` to `false`. The warnings name each change. Successful posts stay linked. A warning about a change that was sent does not make `push` fail.
+
+To correct a comment that the provider rejected from a checkout, edit it in the TUI and push from the TUI. After `oy review comment edit`, or an edit in the TUI, `oy review push` can still send the old text. In a review opened by URL, `oy review comment edit` and `oy review push` send the corrected text.
 
 Oyo records each new comment and reply before it sends it. If the review could not be saved afterwards, run `push` again: Oyo links the posted comments and does not post them again.
 
-If the connection fails after a comment may have reached the provider, or Oyo is stopped at that moment, Oyo holds the comment and shows a warning. Pull and check the provider. If the comment is there, remove your unsent copy. If it is not, remove your copy, write it again and push.
+If the connection fails or times out after a comment may have reached the provider, or Oyo is stopped at that moment, Oyo holds the comment and shows a warning. Pull and check the provider. If the comment is there, remove your unsent copy. If it is not, remove your copy, write it again and push.
 
 If an entry in this record is damaged, Oyo warns with a count, skips the entry and leaves it unchanged. If the entry is for a comment that is not linked yet, Oyo holds that comment in the same way.
 
@@ -563,7 +565,7 @@ For your comments, push can:
 - delete comments you removed locally
 - resolve or unresolve linked provider review threads when the provider API supports it
 
-Resolve changes are sent once per review thread. Forgejo has no review-thread resolve endpoint. A Forgejo resolve attempt produces a warning and does not block other push changes. Pull request conversation comments and local-only comments keep their resolved state locally because they have no provider review thread.
+Resolve changes are sent once per review thread. Forgejo has no review-thread resolve endpoint. A Forgejo resolve attempt produces a warning and makes `push` exit with an error. It does not block other push changes. Pull request conversation comments and local-only comments keep their resolved state locally because they have no provider review thread.
 
 ### Pull request and merge request comments in the TUI
 

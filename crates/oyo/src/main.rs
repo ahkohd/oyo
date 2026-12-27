@@ -5654,9 +5654,16 @@ struct ReviewPushStats {
     deleted: usize,
     skipped: usize,
     changed: Vec<u64>,
-    rejected: bool,
+    unsent: bool,
     warnings: Vec<String>,
     save_error: Option<String>,
+}
+
+impl ReviewPushStats {
+    /// A warning alone does not fail a push: the change may have been sent.
+    fn ok(&self) -> bool {
+        !self.unsent && self.save_error.is_none()
+    }
 }
 
 #[derive(Debug)]
@@ -5684,7 +5691,8 @@ struct ReviewPushOutcome {
     skipped: usize,
     changes: Vec<ReviewPushChange>,
     thread_changes: Vec<ReviewPushThreadChange>,
-    rejected: bool,
+    /// A change that should have reached the provider did not, or may not have.
+    unsent: bool,
     warnings: Vec<String>,
 }
 
@@ -5768,21 +5776,26 @@ fn fetch_github_comments_for_pull(
 }
 
 fn save_pulled_comments(app: &mut App, data: ReviewPullRemoteData) -> Result<ReviewPullStats> {
-    let target = &data.pr().url;
-    let guard = remote_sync::push_journal(app)
-        .map(|path| remote_sync::publication_lock(&path, target))
-        .transpose()?;
-    if let Some(file) = &guard {
-        file.try_lock()
-            .map_err(|error| anyhow!("Cannot import comments during publication: {error}"))?;
-        remote_sync::recover_receipts(app, target)?;
-    }
-
-    let mut stats = ReviewPullStats::default();
-    if let Err(error) = apply_provider_comments_to_app(app, data, &mut stats) {
-        stats.save_error = Some(format!(
+    let unsaved = |error| {
+        Some(format!(
             "Could not save pulled comments. Pull again. {error:#}"
-        ));
+        ))
+    };
+    let mut stats = ReviewPullStats::default();
+    let target = remote_sync::publication_target(app, data.pr());
+    let _guard = match remote_sync::push_journal(app)
+        .map(|path| remote_sync::publication_lock(&path, &target, true))
+        .transpose()
+    {
+        Ok(guard) => guard,
+        Err(error) => {
+            stats.save_error = unsaved(error);
+            return Ok(stats);
+        }
+    };
+    remote_sync::recover_receipts(app, &target)?;
+    if let Err(error) = apply_provider_comments_to_app(app, data, &mut stats) {
+        stats.save_error = unsaved(error);
     }
     stats.pulled = stats.changed.len();
     Ok(stats)
@@ -6170,7 +6183,7 @@ where
     let mut deleted = 0usize;
     let mut skipped = 0usize;
     let mut changes = Vec::new();
-    let mut rejected = false;
+    let mut unsent = false;
     let mut warnings = Vec::new();
     let mut pending_replies = Vec::new();
     for comment in comments {
@@ -6203,7 +6216,7 @@ where
                         warnings.push(format!("Comment {}: {error:#}", comment.id));
                     } else {
                         skipped += 1;
-                        rejected |= remote_sync::confirmed_rejection(&error);
+                        unsent = true;
                         warnings.push(format!("Could not delete comment {}: {error}", comment.id));
                         continue;
                     }
@@ -6221,7 +6234,7 @@ where
                     Ok(provider) => provider,
                     Err(error) => {
                         skipped += 1;
-                        rejected |= remote_sync::confirmed_rejection(&error);
+                        unsent = true;
                         warnings.push(format!("Could not update comment {}: {error}", comment.id));
                         continue;
                     }
@@ -6247,7 +6260,7 @@ where
             Ok(provider) => provider,
             Err(error) => {
                 skipped += 1;
-                rejected |= remote_sync::confirmed_rejection(&error);
+                unsent = true;
                 warnings.push(format!("Could not publish comment {}: {error}", comment.id));
                 continue;
             }
@@ -6278,7 +6291,7 @@ where
             }
             Err(error) => {
                 skipped += 1;
-                rejected |= remote_sync::confirmed_rejection(&error);
+                unsent = true;
                 warnings.push(format!(
                     "Could not reply to {} review comment {parent_comment_id}: {error}",
                     ops.provider_label()
@@ -6303,7 +6316,7 @@ where
             Err(error) => {
                 skipped += 1;
                 let action = if resolved { "resolve" } else { "unresolve" };
-                rejected |= remote_sync::confirmed_rejection(&error);
+                unsent = true;
                 warnings.push(format!(
                     "Could not {action} {} review thread {thread_id}: {error}",
                     ops.provider_label()
@@ -6318,7 +6331,7 @@ where
         skipped,
         changes,
         thread_changes,
-        rejected,
+        unsent,
         warnings,
     })
 }
@@ -6350,7 +6363,7 @@ fn apply_push_outcome_to_app(app: &mut App, outcome: ReviewPushOutcome) -> Revie
         deleted: outcome.deleted,
         skipped: outcome.skipped,
         changed,
-        rejected: outcome.rejected,
+        unsent: outcome.unsent,
         warnings: outcome.warnings,
         save_error: None,
     }
@@ -6620,7 +6633,7 @@ fn handle_review_push_command(
             serde_json::to_string_pretty(&review_json_with_target(
                 &app,
                 serde_json::json!({
-                    "ok": !stats.rejected && stats.save_error.is_none(),
+                    "ok": stats.ok(),
                     "provider": pr.provider.id(),
                     "repo": pr.repo,
                     "url": pr.url,
@@ -6654,8 +6667,8 @@ fn handle_review_push_command(
     if let Some(error) = stats.save_error {
         anyhow::bail!("{error}");
     }
-    if stats.rejected {
-        anyhow::bail!("The provider rejected one or more review changes.");
+    if stats.unsent {
+        anyhow::bail!("Some changes could not be published. Drafts were kept.");
     }
     Ok(())
 }
@@ -9323,15 +9336,13 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                     if !app.is_remote_session() {
                         remote_sync::note_unreadable_entries(app, &pr.url);
                     }
-                    if push.warnings.is_empty() && push.save_error.is_none() {
+                    if push.ok() {
                         app.mark_review_session_clean();
                     }
                     app.set_review_sync_status(None);
                     if let Some(error) = push.save_error {
                         review_sync_pull_stats = None;
                         app.notify(ToastEvent::SelectionActionFailed(error));
-                    } else if push.rejected {
-                        review_sync_pull_stats = None;
                     } else if action == ReviewSyncAction::Sync {
                         let pull = review_sync_pull_stats.take().unwrap_or(ReviewPullStats {
                             pulled: 0,
@@ -10417,7 +10428,7 @@ mod tests {
         },
         App, ViewMode,
     };
-    use anyhow::{anyhow, Result};
+    use anyhow::{anyhow, Context as _, Result};
     use clap::Parser;
     use crossterm::event::{KeyModifiers, MouseEventKind};
     use oyo_core::MultiFileDiff;
@@ -10463,7 +10474,7 @@ mod tests {
         }
     }
 
-    fn test_provider_pr() -> ProviderPr {
+    pub(crate) fn test_provider_pr() -> ProviderPr {
         ProviderPr {
             provider: ReviewProviderKind::GitHub,
             remote: "origin".to_string(),
@@ -11366,7 +11377,7 @@ mod tests {
                 self.calls
                     .borrow_mut()
                     .push(format!("delete:{}", provider.comment_id));
-                Ok(())
+                Err(anyhow!("HTTP 403")).context(crate::forgejo::ReviewCleanupFailed)
             }
 
             fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
@@ -11448,6 +11459,15 @@ mod tests {
         assert_eq!(outcome.updated, 1);
         assert_eq!(outcome.deleted, 1);
         assert_eq!(outcome.thread_changes.len(), 1);
+        assert_eq!(outcome.warnings.len(), 1);
+        let mut app = App::new(
+            MultiFileDiff::from_file_pair("a".into(), "a".into(), "a\n".into(), "b\n".into()),
+            ViewMode::UnifiedPane,
+            0,
+            false,
+            None,
+        );
+        assert!(crate::apply_push_outcome_to_app(&mut app, outcome).ok());
     }
 
     #[test]

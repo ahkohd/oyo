@@ -937,7 +937,10 @@ fn ignore_delete_not_found(result: Result<()>) -> Result<()> {
 fn is_not_found(error: &anyhow::Error) -> bool {
     error.to_string().lines().any(|line| {
         let line = line.trim().to_ascii_lowercase();
-        (line.starts_with("curl:") && line.contains("404"))
+        let line = line
+            .strip_prefix("remote request failed: ")
+            .unwrap_or(&line);
+        line.starts_with("curl: (22) the requested url returned error: 404")
             || line.starts_with("404 ")
             || line.contains("clienterror: 404 ")
             || line.contains("http 404")
@@ -1091,9 +1094,12 @@ mod tests {
         assert!(!can_delete_empty_review(&review));
         assert!(is_not_found(&anyhow!("404 The target couldn't be found.")));
         assert!(is_not_found(&anyhow!(
-            "curl: (22) The requested URL returned error: 404"
+            "Remote request failed: curl: (22) The requested URL returned error: 404"
         )));
         assert!(!is_not_found(&anyhow!("Comment 404 is invalid.")));
+        assert!(!is_not_found(&anyhow!(
+            "Remote request failed: curl: (7) Failed to connect to git.example.test port 4040"
+        )));
     }
 
     #[test]

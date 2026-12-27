@@ -8129,13 +8129,29 @@ impl App {
         // A second session may have imported or edited this comment while pull was fetching it.
         let imported = if let Some(incoming) = incoming {
             let identity = provider_identity(incoming).context("Missing provider identity")?;
+            let mut newer = None;
             if let Some(stored) = rows
                 .iter()
                 .filter_map(|(_, row)| row.as_ref())
                 .find(|row| provider_identity(row) == Some(identity))
             {
-                if let Some(current) = comments.iter_mut().find(|row| row.id == stored.id) {
+                if let Some(index) = comments.iter().position(|row| row.id == stored.id) {
+                    let current = &mut comments[index];
+                    // IDs restart after `review abandon`, so this can be another comment.
+                    anyhow::ensure!(
+                        provider_identity(current) == Some(identity)
+                            || !stored.local_key.is_empty()
+                                && current.local_key == stored.local_key,
+                        "Review changed concurrently. Reload it and try again."
+                    );
                     if baseline.get(&stored.id) == Some(current) {
+                        // The fetched copy can be older than a change saved during the fetch.
+                        // Loading repairs anchors, so they can differ without a save.
+                        newer = (current.body != stored.body
+                            || current.resolved != stored.resolved
+                            || current.deleted != stored.deleted
+                            || current.provider != stored.provider)
+                            .then_some(index);
                         *current = stored.clone();
                         baseline.insert(stored.id, stored.clone());
                     } else {
@@ -8150,11 +8166,9 @@ impl App {
                 }
             }
             let next_id = db_max_id.saturating_add(1).max(self.review_next_comment_id);
-            Some(Self::merge_provider_comment(
-                &mut comments,
-                incoming.clone(),
-                next_id,
-            ))
+            Some(newer.unwrap_or_else(|| {
+                Self::merge_provider_comment(&mut comments, incoming.clone(), next_id)
+            }))
         } else {
             None
         };
@@ -14229,6 +14243,91 @@ mod tests {
         let imported = &reopened.review_comments[2];
         assert_eq!(imported.body, "local edit");
         assert_eq!(imported.provider.as_ref().unwrap().sync_state, "dirty");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pull_is_refused_while_an_editor_is_open_on_a_comment_whose_id_was_reused() {
+        let base = temp_path("pull-reused-id");
+        let mut tui = persistent_test_app(&base);
+        tui.enable_review_mode();
+        let id = add_line_comment(&mut tui, "draft");
+        assert!(tui.open_review_editor_for_id(id));
+        tui.review_insert_char('!');
+        let mut other = persistent_test_app(&base);
+        other.load_review_mode();
+        assert!(other.abandon_review_from_cli().unwrap());
+        let mut incoming = line_comment();
+        incoming.provider = Some(provider_link("clean"));
+        let mut other = persistent_test_app(&base);
+        other.enable_review_mode();
+        assert_eq!(
+            other.try_import_provider_comment(incoming.clone()).unwrap(),
+            id
+        );
+        let stored = |base: &Path| {
+            let mut app = persistent_test_app(base);
+            app.load_review_mode();
+            app.review_comments
+        };
+        let before = stored(&base);
+
+        incoming.body = "edited on the provider".into();
+        let error = tui
+            .try_import_provider_comment(incoming.clone())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("Reload it"), "{error:#}");
+        assert_eq!(stored(&base), before);
+        assert_eq!(tui.review_editor.as_ref().unwrap().text, "draft!");
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.enable_review_mode();
+        assert_eq!(reopened.try_import_provider_comment(incoming).unwrap(), id);
+        assert_eq!(stored(&base)[0].body, "edited on the provider");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pull_keeps_a_change_that_another_process_saved_during_the_fetch() {
+        let base = temp_path("pull-late");
+        let pulled = |id: &str, body: &str| {
+            let mut comment = line_comment();
+            comment.local_key.clear();
+            comment.body = body.into();
+            let mut link = provider_link("clean");
+            link.comment_id = id.into();
+            comment.provider = Some(link);
+            comment
+        };
+        let open = || {
+            let mut app = persistent_test_app(&base);
+            app.enable_review_mode();
+            app
+        };
+        let id = open()
+            .try_import_provider_comment(pulled("10", "A"))
+            .unwrap();
+        let mut late = open();
+        open()
+            .try_import_provider_comment(pulled("10", "B"))
+            .unwrap();
+        assert_eq!(
+            late.try_import_provider_comment(pulled("10", "A")).unwrap(),
+            id
+        );
+        assert_eq!(open().review_comments[0].body, "B");
+        late.try_import_provider_comment(pulled("10", "C")).unwrap();
+        assert_eq!(open().review_comments[0].body, "C");
+
+        // Another comment takes the number. Neither has a key, as in an old review.
+        assert!(open().abandon_review_from_cli().unwrap());
+        open()
+            .try_import_provider_comment(pulled("20", "other"))
+            .unwrap();
+        assert!(late
+            .try_import_provider_comment(pulled("20", "other"))
+            .is_err());
+        assert_eq!(late.review_comments[0].body, "C");
         let _ = std::fs::remove_dir_all(base);
     }
 

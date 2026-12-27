@@ -992,6 +992,10 @@ fn run_response(
     use std::process::Stdio;
     use std::time::{Duration, Instant};
     const LIMIT: u64 = 48 * 1024 * 1024;
+    // A trace prints the comment, whose text could read as the provider's answer.
+    for name in ["GH_DEBUG", "GLAB_DEBUG", "GLAB_DEBUG_HTTP", "DEBUG"] {
+        command.env_remove(name);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
