@@ -13,7 +13,8 @@ use serde_json::{json, Value};
 const FAKE_GH: &str = r#"#!/bin/sh
 cd "$FAKE_GH_DIR" || exit 98
 case "$*" in
-  "api graphql "*mutation*) cat resolved.json ;;
+  "api graphql "*unresolveReviewThread*) echo unresolved >> mutations; cat resolved.json ;;
+  "api graphql "*mutation*) echo resolved >> mutations; cat resolved.json ;;
   "api graphql "*) cat threads.json ;;
   "api user "*) echo '{"login":"me"}' ;;
   "api repos/owner/repo "*) echo '{"full_name":"owner/repo"}' ;;
@@ -38,7 +39,13 @@ case "$*" in
     fi
     cat comment.json ;;
   "api repos/owner/repo/pulls/7/comments "*) cat comments.json ;;
-  "api repos/owner/repo/issues/7/comments "* | "api repos/owner/repo/pulls/7/reviews "*) echo '[]' ;;
+  "api repos/owner/repo/issues/7/comments "*)
+    # Holds a pull that already has the comments, for 20 seconds at most.
+    if [ -e hold ]; then : > held; fi
+    tries=0
+    while [ -e hold ] && [ "$tries" -lt 400 ]; do tries=$((tries + 1)); sleep 0.05; done
+    echo '[]' ;;
+  "api repos/owner/repo/pulls/7/reviews "*) echo '[]' ;;
   *) echo "unexpected gh call: $*" >&2; exit 98 ;;
 esac
 "#;
@@ -370,6 +377,61 @@ fn push_fails_when_a_thread_was_not_resolved() {
     let failed = checkout.sync("push", false);
     assert_eq!(failed["threadsUpdated"], 0, "{failed}");
     assert_eq!(failed["skipped"], 1, "{failed}");
+}
+
+#[test]
+fn push_sends_a_resolution_saved_while_a_pull_fetched_the_new_thread() {
+    // Resolve during the pull; reopen during it; and reopen, then pull again before the push.
+    for (resolved, pull_again) in [(true, false), (false, false), (false, true)] {
+        let checkout = Checkout::new();
+        checkout.sync("push", true);
+        checkout.answer("resolved.json", json!({"data": {}}));
+        // The command line cannot resolve this comment yet. The TUI saves it like this.
+        let save = |resolved: bool| {
+            checkout.open("review.db").execute(
+                "UPDATE comments SET comment_json = json_set(comment_json,
+                     '$.resolved', json(?1), '$.provider.resolvedDirty', json('true'))
+                 WHERE json_extract(comment_json, '$.provider.commentId') = '101'
+                   AND json_extract(comment_json, '$.provider.threadId') IS NULL",
+                [resolved.to_string()],
+            )
+        };
+        if !resolved {
+            assert_eq!(save(true).unwrap(), 1);
+        }
+        let hold = checkout.dir.join("gh/hold");
+        fs::write(&hold, "").unwrap();
+        std::thread::scope(|scope| {
+            let pull = scope.spawn(|| checkout.sync("pull", true));
+            while !checkout.dir.join("gh/held").exists() && !pull.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let saved = save(resolved);
+            fs::remove_file(&hold).unwrap();
+            assert_eq!(saved.unwrap(), 1);
+            pull.join().unwrap();
+        });
+        if pull_again {
+            // The thread was resolved on GitHub after the first pull had read it.
+            let threads = checkout.dir.join("gh/threads.json");
+            let read = fs::read_to_string(&threads).unwrap();
+            let read = read.replace("\"isResolved\":false", "\"isResolved\":true");
+            assert!(read.contains("\"isResolved\":true"));
+            fs::write(threads, read).unwrap();
+            checkout.sync("pull", true);
+        }
+        let case = format!("resolved {resolved}, pull again {pull_again}");
+        for updated in [1, 0] {
+            assert_eq!(
+                checkout.sync("push", true)["threadsUpdated"],
+                updated,
+                "{case}"
+            );
+        }
+        let sent = fs::read_to_string(checkout.dir.join("gh/mutations")).unwrap();
+        let mutation = if resolved { "resolved" } else { "unresolved" };
+        assert_eq!(sent.trim(), mutation, "{case}");
+    }
 }
 
 #[test]
