@@ -731,7 +731,7 @@ fn glab_api_command(host: &str) -> ProcessCommand {
 
 fn ignore_delete_not_found(result: Result<()>) -> Result<()> {
     match result {
-        Err(error) if error.to_string().to_ascii_lowercase().contains("404") => Ok(()),
+        Err(error) if error.to_string().to_ascii_lowercase().contains("http 404") => Ok(()),
         result => result,
     }
 }
@@ -770,6 +770,14 @@ pub(crate) fn percent_encode(value: &str) -> String {
 mod tests {
     use super::{glab_api_command, parse_paginated_json, GlMergeRequestSummary};
     use std::ffi::OsStr;
+
+    #[test]
+    fn delete_checks_http_status_instead_of_note_id() {
+        let delete =
+            |message: &str| super::ignore_delete_not_found(Err(anyhow::anyhow!("{message}")));
+        assert!(delete("glab: Not Found (HTTP 404)").is_ok());
+        assert!(delete("glab: forbidden for .../notes/404 (HTTP 403)").is_err());
+    }
 
     #[test]
     fn glab_api_uses_the_remote_host() {

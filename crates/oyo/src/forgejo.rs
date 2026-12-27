@@ -146,6 +146,15 @@ pub(crate) struct ForgejoPushOps<'a> {
     pub(crate) user: &'a ProviderUser,
 }
 
+#[derive(Debug)]
+pub(crate) struct ReviewCleanupFailed;
+
+impl std::fmt::Display for ReviewCleanupFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Deleted comment, but could not clean up its empty Forgejo review")
+    }
+}
+
 impl ReviewProviderPushOps for ForgejoPushOps<'_> {
     fn provider_label(&self) -> &'static str {
         "Forgejo"
@@ -255,18 +264,15 @@ impl ReviewProviderPushOps for ForgejoPushOps<'_> {
             None,
         ))?;
         if delete_empty_review {
-            let comments: Vec<FjReviewComment> = match cb_json(
-                &self.pr.host,
-                "GET",
-                &format!("{review_path}/comments"),
-                None,
-            ) {
-                Err(error) if is_not_found(&error) => return Ok(()),
-                result => result?,
-            };
-            if comments.is_empty() {
-                ignore_delete_not_found(cb_no_output(&self.pr.host, "DELETE", &review_path, None))?;
-            }
+            finish_review_cleanup(
+                cb_json(
+                    &self.pr.host,
+                    "GET",
+                    &format!("{review_path}/comments"),
+                    None,
+                ),
+                || cb_no_output(&self.pr.host, "DELETE", &review_path, None),
+            )?;
         }
         Ok(())
     }
@@ -908,6 +914,19 @@ fn can_delete_empty_review(review: &FjReview) -> bool {
     review.state == "COMMENT" && review.body.trim().is_empty()
 }
 
+fn finish_review_cleanup(
+    comments: Result<Vec<FjReviewComment>>,
+    delete: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    ignore_delete_not_found(comments.and_then(|rows| {
+        if rows.is_empty() {
+            delete()?;
+        }
+        Ok(())
+    }))
+    .context(ReviewCleanupFailed)
+}
+
 fn ignore_delete_not_found(result: Result<()>) -> Result<()> {
     match result {
         Err(error) if is_not_found(&error) => Ok(()),
@@ -1043,6 +1062,17 @@ mod tests {
                 .as_deref(),
             Some("20")
         );
+    }
+
+    #[test]
+    fn review_cleanup_failure_keeps_comment_deletion_confirmed() {
+        let denied = || anyhow!("curl: (22) The requested URL returned error: 403");
+        let list = finish_review_cleanup(Err(denied()), || panic!("unexpected delete"));
+        let delete = finish_review_cleanup(Ok(Vec::new()), || Err(denied()));
+        for result in [list, delete] {
+            assert!(result.unwrap_err().is::<ReviewCleanupFailed>());
+        }
+        assert!(finish_review_cleanup(Ok(Vec::new()), || Err(anyhow!("HTTP 404"))).is_ok());
     }
 
     #[test]

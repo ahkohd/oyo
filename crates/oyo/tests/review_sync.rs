@@ -22,8 +22,12 @@ case "$*" in
     echo >> posted
     cat reply.json ;;
   *" -X POST repos/owner/repo/pulls/7/comments "*)
-    cat >> posted
-    echo >> posted
+    body=$(cat)
+    case "$body" in
+      *'"body":"oversized"'*) echo 'gh: Payload Too Large (HTTP 413)' >&2; exit 1 ;;
+      *'"body":"invalid"'*) echo 'gh: Invalid input (HTTP 422)' >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$body" >> posted
     if [ -e lose-answer ]; then
       echo 'error connecting to api.github.com' >&2
       exit 1
@@ -107,7 +111,12 @@ impl Checkout {
             "threads.json",
             json!({"data": {"repository": {"pullRequest": {"reviewThreads": threads}}}}),
         );
-        let added = checkout.review(&[
+        checkout.add("mine");
+        checkout
+    }
+
+    fn add(&self, body: &str) {
+        let added = self.review(&[
             "comment",
             "new",
             "-t",
@@ -117,10 +126,9 @@ impl Checkout {
             "--new-line",
             "1",
             "--body",
-            "mine",
+            body,
         ]);
         assert!(added.status.success(), "{added:?}");
-        checkout
     }
 
     fn answer(&self, name: &str, value: Value) {
@@ -230,6 +238,64 @@ fn sync_reports_a_save_that_failed_after_posting_and_does_not_post_again() {
 }
 
 #[test]
+fn rejected_comment_does_not_hide_or_repeat_a_successful_sibling() {
+    let checkout = Checkout::new();
+    checkout.add("invalid");
+    assert_eq!(checkout.sync("push", false)["created"], 1);
+    assert_eq!(checkout.sync("push", false)["created"], 0);
+    assert_eq!(checkout.posted(), 1);
+}
+
+#[test]
+fn oversized_comment_can_be_corrected_after_http_413() {
+    let checkout = Checkout::new();
+    let edit = |body: &str| {
+        checkout
+            .open("review.db")
+            .execute(
+                "UPDATE comments SET comment_json = json_set(comment_json, '$.body', ?1)",
+                [body],
+            )
+            .unwrap();
+    };
+    edit("oversized");
+    assert_eq!(checkout.sync("push", false)["created"], 0);
+    edit("mine");
+    assert_eq!(checkout.sync("push", true)["created"], 1);
+    assert_eq!(checkout.posted(), 1);
+}
+
+#[test]
+fn pull_counts_only_saved_comments_and_retries_without_duplicates() {
+    let checkout = Checkout::new();
+    let read = |name| -> Value {
+        serde_json::from_slice(&fs::read(checkout.dir.join("gh").join(name)).unwrap()).unwrap()
+    };
+    checkout.answer(
+        "comments.json",
+        json!([read("comment.json"), read("reply.json")]),
+    );
+    checkout.refuse_saves(
+        "comments WHEN json_extract(NEW.comment_json, '$.provider.commentId') = '102'",
+    );
+    let failed = checkout.sync("pull", false);
+    assert_eq!(failed["pulled"], 1, "{failed}");
+    assert_eq!(failed["changedComments"].as_array().unwrap().len(), 1);
+    assert!(failed["saveError"].to_string().contains("refused"));
+    let ids = || -> String {
+        checkout.open("review.db").query_row(
+            "SELECT group_concat(json_extract(comment_json, '$.provider.commentId') ORDER BY id) FROM comments",
+            [],
+            |row| row.get(0),
+        ).unwrap()
+    };
+    assert_eq!(ids(), "101");
+    checkout.allow_saves();
+    checkout.sync("pull", true);
+    assert_eq!(ids(), "101,102");
+}
+
+#[test]
 fn push_does_not_repeat_a_comment_whose_answer_was_lost() {
     let checkout = Checkout::new();
     fs::write(checkout.dir.join("gh/lose-answer"), "").unwrap();
@@ -278,18 +344,33 @@ fn a_recovered_reply_stays_in_its_thread() {
     );
     checkout.sync("push", false);
     checkout.allow_saves();
+    // Older versions journaled the raw reply before attaching the parent thread.
+    let stripped = checkout
+        .open("provider-sync.db")
+        .execute(
+            "UPDATE mutations SET receipt = json_remove(
+             receipt, '$.inReplyToId', '$.threadId', '$.threadResolved')
+         WHERE json_extract(receipt, '$.commentId') = '102'
+           AND json_extract(receipt, '$.threadId') = 'thread'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(stripped, 1);
     checkout.sync("push", true);
 
-    let thread: Option<String> = checkout
+    let provider: String = checkout
         .open("review.db")
         .query_row(
-            "SELECT json_extract(comment_json, '$.provider.threadId') FROM comments
+            "SELECT json_extract(comment_json, '$.provider') FROM comments
              WHERE json_extract(comment_json, '$.provider.commentId') = '102'",
             [],
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(thread.as_deref(), Some("thread"));
+    let provider: Value = serde_json::from_str(&provider).unwrap();
+    assert_eq!(provider["inReplyToId"], "101");
+    assert_eq!(provider["threadId"], "thread");
+    assert_eq!(provider["threadResolved"], false);
 }
 
 #[test]
