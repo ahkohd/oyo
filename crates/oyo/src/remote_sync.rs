@@ -42,6 +42,38 @@ pub(crate) fn push_journal(app: &App) -> Option<PathBuf> {
         .map(|path| path.with_file_name("provider-sync.db"))
 }
 
+// A pull must not import a visible POST before its receipt has been recorded.
+pub(crate) fn publication_lock(path: &std::path::Path, target: &str) -> Result<std::fs::File> {
+    let path = path.with_file_name(format!("provider-sync-{}.lock", crate::review_hash(target)));
+    Ok(std::fs::File::options()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)?)
+}
+
+pub(crate) fn confirmed_rejection(error: &anyhow::Error) -> bool {
+    if error.is::<WriteFailure>() {
+        return false;
+    }
+    let message = error.to_string();
+    let diagnostic = message
+        .strip_prefix("Remote request failed: ")
+        .unwrap_or(&message);
+    let status = diagnostic
+        .strip_prefix("HTTP ")
+        .or_else(|| diagnostic.strip_prefix("curl: (22) The requested URL returned error: "))
+        .or_else(|| {
+            diagnostic
+                .strip_suffix(')')?
+                .rsplit_once("(HTTP ")
+                .map(|(_, code)| code)
+        });
+    status.is_some_and(|code| {
+        code.len() == 3 && code.starts_with('4') && code.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
 /// `None` for a journal value that this version cannot decode. An SQLite error is still an error.
 fn decode<T: serde::de::DeserializeOwned>(value: rusqlite::types::ValueRef) -> Option<T> {
     match value {
@@ -70,6 +102,18 @@ fn journal_entry(row: &rusqlite::Row) -> rusqlite::Result<Option<JournalEntry>> 
             None => return Ok(None),
         },
     };
+    let mut receipt: Option<ReviewProviderComment> = receipt;
+    if operation == "reply" {
+        if let (Some(answer), Some(sent)) = (&mut receipt, &submitted.provider) {
+            if answer.thread_id.is_none() {
+                answer.thread_id.clone_from(&sent.thread_id);
+            }
+            answer.thread_resolved = answer.thread_resolved.or(sent.thread_resolved);
+            if answer.in_reply_to_id.is_none() {
+                answer.in_reply_to_id.clone_from(&sent.in_reply_to_id);
+            }
+        }
+    }
     let agrees =
         submitted.local_key == local_key && matches!(operation.as_str(), "create" | "reply");
     Ok(agrees.then_some(JournalEntry {
@@ -116,6 +160,7 @@ fn read_journal(
 /// Skips entries that it cannot read: they must not block every later sync.
 pub(crate) fn recover_receipts(app: &mut App, target: &str) -> Result<()> {
     let (receipts, unreadable) = read_journal(app, target)?;
+    app.load_receipt_owners(&receipts)?;
     for (submitted, provider) in receipts {
         app.apply_review_comment_receipt(&submitted, provider);
     }
@@ -350,6 +395,10 @@ impl<'a> JournaledPushOps<'a> {
             }
             return execute(self.inner.as_mut());
         };
+        let guard = publication_lock(path, &self.target)?;
+        guard
+            .try_lock_shared()
+            .map_err(|error| anyhow!("Cannot publish while importing comments: {error}"))?;
         let conn = rusqlite::Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
@@ -412,20 +461,10 @@ impl<'a> JournaledPushOps<'a> {
                 Ok(provider)
             }
             Err(error) => {
-                let message = error.to_string();
-                let explicit_rejection = [
-                    "HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 422",
-                    "HTTP 429",
-                ]
-                .iter()
-                .any(|status| {
-                    message.contains(status)
-                        || message.contains(&format!("returned error: {}", &status[5..]))
-                });
                 let retry_safe = match error.downcast_ref::<WriteFailure>() {
                     Some(WriteFailure::NotAttempted(_)) => true,
                     Some(WriteFailure::MayHaveSucceeded(_)) => false,
-                    None => explicit_rejection,
+                    None => confirmed_rejection(&error),
                 };
                 if retry_safe || !create {
                     conn.execute("DELETE FROM mutations WHERE operation_key = ?1", [&key])?;
@@ -575,7 +614,7 @@ pub(crate) fn run_cli(
                 app.set_review_pull_request_target(Some(crate::review_pull_request_target(&pr)));
                 crate::set_review_pr_target_metadata(&mut app, &pr);
                 let stats = crate::save_pulled_comments(&mut app, *data)?;
-                serde_json::json!({"ok": stats.save_error.is_none(), "pulled": stats.pulled, "skipped": stats.skipped, "saveError": stats.save_error})
+                serde_json::json!({"ok": stats.save_error.is_none(), "pulled": stats.pulled, "changedComments": stats.changed, "skipped": stats.skipped, "saveError": stats.save_error})
             }
             ReviewSyncWorkerResult::Push { outcome, .. } => {
                 push_output(crate::save_push_outcome(&mut app, outcome))

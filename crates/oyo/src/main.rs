@@ -5638,7 +5638,7 @@ fn review_app_for_pr(
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ReviewPullStats {
     pulled: usize,
     skipped: usize,
@@ -5654,6 +5654,7 @@ struct ReviewPushStats {
     deleted: usize,
     skipped: usize,
     changed: Vec<u64>,
+    rejected: bool,
     warnings: Vec<String>,
     save_error: Option<String>,
 }
@@ -5683,6 +5684,7 @@ struct ReviewPushOutcome {
     skipped: usize,
     changes: Vec<ReviewPushChange>,
     thread_changes: Vec<ReviewPushThreadChange>,
+    rejected: bool,
     warnings: Vec<String>,
 }
 
@@ -5765,14 +5767,33 @@ fn fetch_github_comments_for_pull(
     })
 }
 
+fn save_pulled_comments(app: &mut App, data: ReviewPullRemoteData) -> Result<ReviewPullStats> {
+    let target = &data.pr().url;
+    let guard = remote_sync::push_journal(app)
+        .map(|path| remote_sync::publication_lock(&path, target))
+        .transpose()?;
+    if let Some(file) = &guard {
+        file.try_lock()
+            .map_err(|error| anyhow!("Cannot import comments during publication: {error}"))?;
+        remote_sync::recover_receipts(app, target)?;
+    }
+
+    let mut stats = ReviewPullStats::default();
+    if let Err(error) = apply_provider_comments_to_app(app, data, &mut stats) {
+        stats.save_error = Some(format!(
+            "Could not save pulled comments. Pull again. {error:#}"
+        ));
+    }
+    stats.pulled = stats.changed.len();
+    Ok(stats)
+}
+
 fn apply_provider_comments_to_app(
     app: &mut App,
     data: ReviewPullRemoteData,
-) -> Result<ReviewPullStats> {
-    // A comment posted before a failed save must not be imported as a new one.
-    remote_sync::recover_receipts(app, &data.pr().url.clone())?;
-    let mut changed = Vec::new();
-    let mut skipped = 0usize;
+    stats: &mut ReviewPullStats,
+) -> Result<()> {
+    app.retry_failed_review_save()?;
     match data {
         ReviewPullRemoteData::GitHub {
             pr,
@@ -5783,29 +5804,36 @@ fn apply_provider_comments_to_app(
             conversation_users,
         } => {
             app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo);
+            app.retry_failed_review_save()?;
             for comment in provider_comments {
                 match github_comment_to_review_comment(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
-                    Err(_) => skipped += 1,
+                    Ok(comment) => stats
+                        .changed
+                        .push(app.try_import_provider_comment(comment)?),
+                    Err(_) => stats.skipped += 1,
                 }
             }
             for comment in issue_comments {
                 if !conversation_users.contains(&comment.user.login) {
-                    skipped += 1;
+                    stats.skipped += 1;
                     continue;
                 }
                 match github_issue_comment_to_review_comment(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
-                    Err(_) => skipped += 1,
+                    Ok(comment) => stats
+                        .changed
+                        .push(app.try_import_provider_comment(comment)?),
+                    Err(_) => stats.skipped += 1,
                 }
             }
             for review in reviews {
                 match github_review_to_review_comment(app, &pr, review) {
                     Ok(Some(comment)) => {
-                        changed.push(app.upsert_provider_review_comment(comment));
+                        stats
+                            .changed
+                            .push(app.try_import_provider_comment(comment)?);
                     }
                     Ok(None) => {}
-                    Err(_) => skipped += 1,
+                    Err(_) => stats.skipped += 1,
                 }
             }
         }
@@ -5819,8 +5847,10 @@ fn apply_provider_comments_to_app(
                     gitlab::discussion_to_review_comments(app, &pr, &user.login, discussion)
                 {
                     match comment {
-                        Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
-                        Err(_) => skipped += 1,
+                        Ok(comment) => stats
+                            .changed
+                            .push(app.try_import_provider_comment(comment)?),
+                        Err(_) => stats.skipped += 1,
                     }
                 }
             }
@@ -5833,33 +5863,23 @@ fn apply_provider_comments_to_app(
         } => {
             for comment in forgejo::review_comments_to_oyo(app, &pr, &user.login, review_comments) {
                 match comment {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
-                    Err(_) => skipped += 1,
+                    Ok(comment) => stats
+                        .changed
+                        .push(app.try_import_provider_comment(comment)?),
+                    Err(_) => stats.skipped += 1,
                 }
             }
             for comment in issue_comments {
                 match forgejo::issue_comment_to_oyo(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
-                    Err(_) => skipped += 1,
+                    Ok(comment) => stats
+                        .changed
+                        .push(app.try_import_provider_comment(comment)?),
+                    Err(_) => stats.skipped += 1,
                 }
             }
         }
     }
-    Ok(ReviewPullStats {
-        pulled: changed.len(),
-        skipped,
-        changed,
-        save_error: None,
-    })
-}
-
-fn save_pulled_comments(app: &mut App, data: ReviewPullRemoteData) -> Result<ReviewPullStats> {
-    let mut stats = apply_provider_comments_to_app(app, data)?;
-    stats.save_error = app
-        .retry_failed_review_save()
-        .err()
-        .map(|error| format!("The pulled comments were not saved. Pull again. {error:#}"));
-    Ok(stats)
+    Ok(())
 }
 
 fn pull_provider_comments_into_app(
@@ -6150,6 +6170,7 @@ where
     let mut deleted = 0usize;
     let mut skipped = 0usize;
     let mut changes = Vec::new();
+    let mut rejected = false;
     let mut warnings = Vec::new();
     let mut pending_replies = Vec::new();
     for comment in comments {
@@ -6174,10 +6195,18 @@ where
                 continue;
             }
             if comment.deleted {
-                if let Err(error) = ops.delete(provider) {
-                    skipped += 1;
-                    warnings.push(format!("Could not delete comment {}: {error}", comment.id));
+                if provider.sync_state != "deleted" {
                     continue;
+                }
+                if let Err(error) = ops.delete(provider) {
+                    if error.is::<forgejo::ReviewCleanupFailed>() {
+                        warnings.push(format!("Comment {}: {error:#}", comment.id));
+                    } else {
+                        skipped += 1;
+                        rejected |= remote_sync::confirmed_rejection(&error);
+                        warnings.push(format!("Could not delete comment {}: {error}", comment.id));
+                        continue;
+                    }
                 }
                 changes.push(ReviewPushChange {
                     submitted: comment.clone(),
@@ -6192,6 +6221,7 @@ where
                     Ok(provider) => provider,
                     Err(error) => {
                         skipped += 1;
+                        rejected |= remote_sync::confirmed_rejection(&error);
                         warnings.push(format!("Could not update comment {}: {error}", comment.id));
                         continue;
                     }
@@ -6217,6 +6247,7 @@ where
             Ok(provider) => provider,
             Err(error) => {
                 skipped += 1;
+                rejected |= remote_sync::confirmed_rejection(&error);
                 warnings.push(format!("Could not publish comment {}: {error}", comment.id));
                 continue;
             }
@@ -6247,6 +6278,7 @@ where
             }
             Err(error) => {
                 skipped += 1;
+                rejected |= remote_sync::confirmed_rejection(&error);
                 warnings.push(format!(
                     "Could not reply to {} review comment {parent_comment_id}: {error}",
                     ops.provider_label()
@@ -6271,6 +6303,7 @@ where
             Err(error) => {
                 skipped += 1;
                 let action = if resolved { "resolve" } else { "unresolve" };
+                rejected |= remote_sync::confirmed_rejection(&error);
                 warnings.push(format!(
                     "Could not {action} {} review thread {thread_id}: {error}",
                     ops.provider_label()
@@ -6285,6 +6318,7 @@ where
         skipped,
         changes,
         thread_changes,
+        rejected,
         warnings,
     })
 }
@@ -6293,8 +6327,9 @@ fn apply_push_outcome_to_app(app: &mut App, outcome: ReviewPushOutcome) -> Revie
     let mut changed = Vec::new();
     let threads_updated = outcome.thread_changes.len();
     for change in outcome.changes {
-        app.apply_review_comment_receipt(&change.submitted, change.provider);
-        changed.push(change.id);
+        if app.apply_review_comment_receipt(&change.submitted, change.provider) {
+            changed.push(change.id);
+        }
     }
     for change in outcome.thread_changes {
         changed.extend(app.mark_review_thread_synced(
@@ -6315,6 +6350,7 @@ fn apply_push_outcome_to_app(app: &mut App, outcome: ReviewPushOutcome) -> Revie
         deleted: outcome.deleted,
         skipped: outcome.skipped,
         changed,
+        rejected: outcome.rejected,
         warnings: outcome.warnings,
         save_error: None,
     }
@@ -6584,7 +6620,7 @@ fn handle_review_push_command(
             serde_json::to_string_pretty(&review_json_with_target(
                 &app,
                 serde_json::json!({
-                    "ok": stats.save_error.is_none(),
+                    "ok": !stats.rejected && stats.save_error.is_none(),
                     "provider": pr.provider.id(),
                     "repo": pr.repo,
                     "url": pr.url,
@@ -6615,7 +6651,13 @@ fn handle_review_push_command(
             eprintln!("Warning: {warning}");
         }
     }
-    stats.save_error.map_or(Ok(()), |error| Err(anyhow!(error)))
+    if let Some(error) = stats.save_error {
+        anyhow::bail!("{error}");
+    }
+    if stats.rejected {
+        anyhow::bail!("The provider rejected one or more review changes.");
+    }
+    Ok(())
 }
 
 fn review_log_entries(config: &config::Config, args: &Args) -> Result<Vec<serde_json::Value>> {
@@ -9223,7 +9265,17 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                     );
                     app.set_review_pull_request_target(Some(review_pull_request_target(&pr)));
                     set_review_pr_target_metadata(app, &pr);
-                    match apply_provider_comments_to_app(app, *data) {
+                    match save_pulled_comments(app, *data) {
+                        Ok(ReviewPullStats {
+                            save_error: Some(error),
+                            ..
+                        }) => {
+                            review_sync_pull_stats = None;
+                            app.set_review_sync_status(None);
+                            app.notify(ToastEvent::SelectionActionFailed(format!(
+                                "Pull failed: {error}"
+                            )));
+                        }
                         Ok(pull) if action == ReviewSyncAction::Sync => {
                             if let Some(comments) = comments_to_push(app) {
                                 review_sync_pull_stats = Some(pull);
@@ -9267,15 +9319,20 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         &user.login,
                         user.avatar_url.clone(),
                     );
-                    let push = apply_push_outcome_to_app(app, outcome);
+                    let push = save_push_outcome(app, outcome);
                     if !app.is_remote_session() {
                         remote_sync::note_unreadable_entries(app, &pr.url);
                     }
-                    if push.warnings.is_empty() {
+                    if push.warnings.is_empty() && push.save_error.is_none() {
                         app.mark_review_session_clean();
                     }
                     app.set_review_sync_status(None);
-                    if action == ReviewSyncAction::Sync {
+                    if let Some(error) = push.save_error {
+                        review_sync_pull_stats = None;
+                        app.notify(ToastEvent::SelectionActionFailed(error));
+                    } else if push.rejected {
+                        review_sync_pull_stats = None;
+                    } else if action == ReviewSyncAction::Sync {
                         let pull = review_sync_pull_stats.take().unwrap_or(ReviewPullStats {
                             pulled: 0,
                             skipped: 0,
@@ -11359,6 +11416,7 @@ mod tests {
             provider.repo = "group/sub/repo".to_string();
             provider.pr_number = 1;
             provider.comment_id = "30".to_string();
+            provider.sync_state = "deleted".to_string();
         }
 
         let mut resolve = sync_comment(5, "review", Some("thread-4"), Some(false), true);

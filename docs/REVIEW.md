@@ -454,6 +454,10 @@ If Oyo cannot find one matching pull request or merge request, it stops with an 
 
 If Oyo cannot save the review, `pull` and `push` print the reason and exit with an error. With `--json`, `ok` is `false`, `saveError` holds the reason, and `created`, `updated`, `deleted` and `threadsUpdated` count what reached the provider. `push` sends nothing if the save fails before it starts, in the TUI too.
 
+If a pull stops partway through, `pulled` counts only comments saved before the failure. Fix the storage problem and pull again. TUI Sync stops before pushing if a pull cannot be saved.
+
+If the provider rejects a write, `push` exits with an error and sets `ok` to `false`. Check the warnings for the rejected comments. Successful posts stay linked. Correct the rejected drafts and push again.
+
 Oyo records each new comment and reply before it sends it. If the review could not be saved afterwards, run `push` again: Oyo links the posted comments and does not post them again.
 
 If the connection fails after a comment may have reached the provider, or Oyo is stopped at that moment, Oyo holds the comment and shows a warning. Pull and check the provider. If the comment is there, remove your unsent copy. If it is not, remove your copy, write it again and push.
