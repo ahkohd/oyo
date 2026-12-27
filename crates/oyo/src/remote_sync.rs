@@ -60,13 +60,18 @@ pub(crate) fn confirmed_rejection(error: &anyhow::Error) -> bool {
     let diagnostic = message
         .strip_prefix("Remote request failed: ")
         .unwrap_or(&message);
-    [400, 401, 403, 404, 409, 413, 422, 429]
-        .iter()
-        .any(|status| {
-            diagnostic == format!("HTTP {status}")
-                || diagnostic.ends_with(&format!("(HTTP {status})"))
-                || diagnostic == format!("curl: (22) The requested URL returned error: {status}")
-        })
+    let status = diagnostic
+        .strip_prefix("HTTP ")
+        .or_else(|| diagnostic.strip_prefix("curl: (22) The requested URL returned error: "))
+        .or_else(|| {
+            diagnostic
+                .strip_suffix(')')?
+                .rsplit_once("(HTTP ")
+                .map(|(_, code)| code)
+        });
+    status.is_some_and(|code| {
+        code.len() == 3 && code.starts_with('4') && code.bytes().all(|b| b.is_ascii_digit())
+    })
 }
 
 /// `None` for a journal value that this version cannot decode. An SQLite error is still an error.

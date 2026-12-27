@@ -25,6 +25,7 @@ case "$*" in
     body=$(cat)
     case "$body" in
       *'"body":"oversized"'*) echo 'gh: Payload Too Large (HTTP 413)' >&2; exit 1 ;;
+      *'"body":"gone"'*) echo 'gh: Gone (HTTP 410)' >&2; exit 1 ;;
       *'"body":"invalid"'*) echo 'gh: Invalid input (HTTP 422)' >&2; exit 1 ;;
     esac
     printf '%s\n' "$body" >> posted
@@ -239,11 +240,13 @@ fn sync_reports_a_save_that_failed_after_posting_and_does_not_post_again() {
 
 #[test]
 fn rejected_comment_does_not_hide_or_repeat_a_successful_sibling() {
-    let checkout = Checkout::new();
-    checkout.add("invalid");
-    assert_eq!(checkout.sync("push", false)["created"], 1);
-    assert_eq!(checkout.sync("push", false)["created"], 0);
-    assert_eq!(checkout.posted(), 1);
+    for body in ["invalid", "gone"] {
+        let checkout = Checkout::new();
+        checkout.add(body);
+        assert_eq!(checkout.sync("push", false)["created"], 1);
+        assert_eq!(checkout.sync("push", false)["created"], 0);
+        assert_eq!(checkout.posted(), 1);
+    }
 }
 
 #[test]
