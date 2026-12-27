@@ -3,7 +3,7 @@ use crate::{
     ReviewProviderComment, ReviewProviderPushOps, ReviewRemote, ReviewSyncAction, ReviewSyncWorker,
     ReviewSyncWorkerResult,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{
@@ -43,35 +43,69 @@ pub(crate) fn push_journal(app: &App) -> Option<PathBuf> {
 }
 
 // A pull must not import a visible POST before its receipt has been recorded.
-pub(crate) fn publication_lock(path: &std::path::Path, target: &str) -> Result<std::fs::File> {
+pub(crate) fn publication_lock(
+    path: &std::path::Path,
+    target: &str,
+    pulling: bool,
+) -> Result<std::fs::File> {
     let path = path.with_file_name(format!("provider-sync-{}.lock", crate::review_hash(target)));
-    Ok(std::fs::File::options()
+    let file = std::fs::File::options()
         .create(true)
         .append(true)
         .read(true)
-        .open(path)?)
+        .open(&path)
+        .with_context(|| format!("Cannot open {}", path.display()))?;
+    let locked = if pulling {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    };
+    match locked {
+        Err(std::fs::TryLockError::WouldBlock) if pulling => {
+            bail!("Cannot import comments during publication")
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("Cannot publish while importing comments. Push again.")
+        }
+        // Some file systems have no locks. Sync works there without this protection.
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => Ok(file),
+    }
 }
 
-pub(crate) fn confirmed_rejection(error: &anyhow::Error) -> bool {
-    if error.is::<WriteFailure>() {
-        return false;
-    }
+/// The name of the review in the push journal and the publication lock.
+pub(crate) fn publication_target(app: &App, pr: &ProviderPr) -> String {
+    RemoteReviewContext::from_app(app)
+        .map_or_else(|_| pr.url.clone(), |context| context.target.canonical_url())
+}
+
+/// Whether the provider refused a write, so that it is safe to send it again.
+fn confirmed_rejection(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     let diagnostic = message
         .strip_prefix("Remote request failed: ")
         .unwrap_or(&message);
+    // `gh` and `glab` put the status after the provider's message, which can quote the comment.
+    // A hint can follow. Line breaks are escaped in the transport error.
     let status = diagnostic
-        .strip_prefix("HTTP ")
-        .or_else(|| diagnostic.strip_prefix("curl: (22) The requested URL returned error: "))
+        .rsplit_once("(HTTP ")
+        .map(|(_, status)| status)
         .or_else(|| {
-            diagnostic
-                .strip_suffix(')')?
-                .rsplit_once("(HTTP ")
-                .map(|(_, code)| code)
+            diagnostic.split("\\n").find_map(|line| {
+                [
+                    "HTTP ",
+                    "gh: HTTP ",
+                    "glab: HTTP ",
+                    "curl: (22) The requested URL returned error: ",
+                ]
+                .iter()
+                .find_map(|prefix| line.strip_prefix(prefix))
+            })
         });
-    status.is_some_and(|code| {
-        code.len() == 3 && code.starts_with('4') && code.bytes().all(|b| b.is_ascii_digit())
-    })
+    let code = status
+        .and_then(|status| status.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|code| code.parse::<u16>().ok());
+    // A proxy can send a timeout after the provider accepted the comment.
+    code.is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 425 | 499))
 }
 
 /// `None` for a journal value that this version cannot decode. An SQLite error is still an error.
@@ -280,7 +314,9 @@ impl RemoteReviewContext {
                 && match comment.provider.as_ref() {
                     None => !comment.deleted && comment.in_reply_to.is_none(),
                     Some(provider) if provider.comment_id.is_empty() => !comment.deleted,
-                    Some(provider) => comment.deleted || provider.sync_state == "dirty",
+                    Some(provider) => {
+                        matches!(provider.sync_state.as_str(), "dirty" | "deleted")
+                    }
                 };
             let resolution_pending = !comment.deleted
                 && comment.provider.as_ref().is_some_and(|provider| {
@@ -395,10 +431,7 @@ impl<'a> JournaledPushOps<'a> {
             }
             return execute(self.inner.as_mut());
         };
-        let guard = publication_lock(path, &self.target)?;
-        guard
-            .try_lock_shared()
-            .map_err(|error| anyhow!("Cannot publish while importing comments: {error}"))?;
+        let _guard = publication_lock(path, &self.target, false)?;
         let conn = rusqlite::Connection::open(path)?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
@@ -583,7 +616,7 @@ pub(crate) fn spawn(
 }
 
 fn push_output(stats: crate::ReviewPushStats) -> Value {
-    serde_json::json!({"ok": stats.warnings.is_empty() && stats.save_error.is_none(), "created": stats.created, "updated": stats.updated, "deleted": stats.deleted, "threadsUpdated": stats.threads_updated, "warnings": stats.warnings, "saveError": stats.save_error})
+    serde_json::json!({"ok": stats.ok(), "created": stats.created, "updated": stats.updated, "deleted": stats.deleted, "threadsUpdated": stats.threads_updated, "warnings": stats.warnings, "saveError": stats.save_error})
 }
 
 pub(crate) fn run_cli(
@@ -635,17 +668,77 @@ pub(crate) fn run_cli(
             output["created"], output["updated"], output["deleted"], output["threadsUpdated"]
         );
     }
-    if let Some(error) = output["saveError"].as_str() {
-        for warning in output["warnings"].as_array().into_iter().flatten() {
-            eprintln!("Warning: {}", warning.as_str().unwrap_or_default());
-        }
-        bail!("{error}");
-    }
-    if output["ok"] == false {
+    if output["ok"] == false && output["saveError"].is_null() {
         bail!(
             "Some changes could not be published. Drafts were kept: {}",
             output["warnings"]
         );
     }
-    Ok(())
+    if !json || !output["saveError"].is_null() {
+        for warning in output["warnings"].as_array().into_iter().flatten() {
+            eprintln!("Warning: {}", warning.as_str().unwrap_or_default());
+        }
+    }
+    output["saveError"]
+        .as_str()
+        .map_or(Ok(()), |error| Err(anyhow!("{error}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::review::{ReviewRange, ReviewSide, ReviewTargetKind};
+    use crate::app::ViewMode;
+    use oyo_core::MultiFileDiff;
+    use serde_json::json;
+
+    const URL: &str = "https://github.com/owner/repo/pull/7";
+
+    fn remote_app(head: &str) -> App {
+        let mut diff = MultiFileDiff::from_file_pair(
+            "file.txt".into(),
+            "file.txt".into(),
+            "old\n".into(),
+            "new\n".into(),
+        );
+        diff.remote_snapshot = Some(json!({
+            "version": 1, "provider": "github", "target": URL, "afterRevision": head
+        }));
+        App::new(diff, ViewMode::UnifiedPane, 0, false, None)
+    }
+
+    #[test]
+    fn only_a_deletion_that_was_not_sent_needs_the_reviewed_revision() {
+        let mut app = remote_app("old");
+        app.add_review_comment_from_cli(
+            "file.txt",
+            ReviewTargetKind::Line,
+            Some(ReviewSide::New),
+            None,
+            Some(ReviewRange { start: 1, end: 1 }),
+            "mine".into(),
+        )
+        .unwrap();
+        let mut comment = app.review_comments_for_sync().unwrap().remove(0);
+        comment.deleted = true;
+        let context = RemoteReviewContext::from_app(&remote_app("new")).unwrap();
+        for (state, allowed) in [("deleted", false), ("clean", true)] {
+            comment.provider = serde_json::from_value(json!({
+                "provider": "github", "remote": "origin", "repo": "owner/repo", "prNumber": 7,
+                "commentId": "101", "apiKind": "review", "syncState": state
+            }))
+            .unwrap();
+            let result = context.verify_new_comments(std::slice::from_ref(&comment));
+            assert_eq!(result.is_ok(), allowed, "{state}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn a_review_opened_by_url_is_named_by_that_url() {
+        let pr = ProviderPr {
+            url: "https://git.example.test/owner/repo/pull/7".into(),
+            ..crate::tests::test_provider_pr()
+        };
+        assert_eq!(publication_target(&remote_app("head"), &pr), URL);
+    }
 }
