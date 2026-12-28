@@ -336,6 +336,25 @@ fn provider_identity(comment: &ReviewComment) -> Option<(&str, &str, u64, &str, 
     ))
 }
 
+/// Links the pulled thread, and takes its state unless the resolution changed locally.
+fn take_provider_thread(existing: &mut ReviewComment, pulled: &ReviewComment, local: bool) {
+    let Some(incoming) = pulled
+        .provider
+        .as_ref()
+        .filter(|provider| provider.api_kind == "review" && provider.thread_resolved.is_some())
+    else {
+        return;
+    };
+    if !local {
+        existing.resolved = pulled.resolved;
+    }
+    if let Some(provider) = existing.provider.as_mut() {
+        provider.thread_id.clone_from(&incoming.thread_id);
+        provider.thread_resolved = incoming.thread_resolved;
+        provider.resolved_dirty = incoming.thread_resolved != Some(existing.resolved);
+    }
+}
+
 /// Keeps what another process stored in the fields this session did not change.
 fn keep_concurrent_edits(
     comment: &mut ReviewComment,
@@ -8152,8 +8171,20 @@ impl App {
                             || current.deleted != stored.deleted
                             || current.provider != stored.provider)
                             .then_some(index);
+                        let resolved = current.resolved;
                         *current = stored.clone();
                         baseline.insert(stored.id, stored.clone());
+                        // Only a pull learns the thread of a posted comment.
+                        if let (Some(_), Some(link)) = (newer, &stored.provider) {
+                            if link.thread_resolved.is_none() {
+                                let local = link.resolved_dirty || stored.resolved != resolved;
+                                take_provider_thread(current, incoming, local);
+                                // The fetched state can be older than the change.
+                                if let Some(link) = current.provider.as_mut() {
+                                    link.resolved_dirty |= local;
+                                }
+                            }
+                        }
                     } else {
                         anyhow::ensure!(
                             provider_identity(current) == Some(identity),
@@ -9457,20 +9488,7 @@ impl App {
                         matches!(provider.sync_state.as_str(), "dirty" | "deleted")
                     });
                 if local_content_change {
-                    if let Some(incoming) = comment.provider.as_ref().filter(|provider| {
-                        provider.api_kind == "review" && provider.thread_resolved.is_some()
-                    }) {
-                        if !local_resolution_change {
-                            existing.resolved = comment.resolved;
-                        }
-                        if let Some(provider) = existing.provider.as_mut() {
-                            provider.thread_id.clone_from(&incoming.thread_id);
-                            provider.thread_resolved = incoming.thread_resolved;
-                            provider.resolved_dirty = incoming
-                                .thread_resolved
-                                .is_some_and(|remote| remote != existing.resolved);
-                        }
-                    }
+                    take_provider_thread(existing, &comment, local_resolution_change);
                     return index;
                 }
                 comment.id = id;
@@ -14329,6 +14347,75 @@ mod tests {
             .is_err());
         assert_eq!(late.review_comments[0].body, "C");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pull_links_the_thread_of_a_comment_that_another_process_changed_during_the_fetch() {
+        let thread = |resolved: Option<bool>| {
+            let mut comment = line_comment();
+            let mut link = provider_link("clean");
+            link.thread_id = resolved.map(|_| "thread".into());
+            link.thread_resolved = resolved;
+            comment.provider = Some(link);
+            comment.resolved = resolved == Some(true);
+            comment
+        };
+        // The change, the thread state on the provider, and the result:
+        // resolved, still to be sent, sync state.
+        for (change, remote, resolved, pending, sync_state) in [
+            ("resolve", false, true, true, "clean"),
+            ("resolve", true, true, true, "clean"),
+            ("reopen", false, false, true, "clean"),
+            ("edit", false, false, false, "dirty"),
+            ("edit", true, true, false, "dirty"),
+            ("delete", false, false, false, "deleted"),
+            // Pushed during the fetch, so the fetched state is the old one.
+            ("resolve and push", false, true, false, "clean"),
+        ] {
+            let base = temp_path("pull-late-thread");
+            let open = || {
+                let mut app = persistent_test_app(&base);
+                app.enable_review_mode();
+                app
+            };
+            let id = open().try_import_provider_comment(thread(None)).unwrap();
+            if change == "reopen" {
+                assert!(open()
+                    .set_review_comment_resolved_from_cli(id, true)
+                    .unwrap());
+            }
+            let mut late = open();
+            let mut other = open();
+            let changed = match change {
+                "reopen" => other.set_review_comment_resolved_from_cli(id, false),
+                "edit" => other.edit_review_comment_from_cli(id, "edited".into()),
+                "delete" => other.remove_review_comment_from_cli(id),
+                "resolve" => other.set_review_comment_resolved_from_cli(id, true),
+                _ => other
+                    .try_import_provider_comment(thread(Some(true)))
+                    .map(|_| true),
+            };
+            assert!(changed.unwrap(), "{change}");
+            let mut fetched = thread(Some(remote));
+            fetched.body = "edited on the provider".into();
+            late.try_import_provider_comment(fetched).unwrap();
+
+            let mut reopened = persistent_test_app(&base);
+            reopened.load_review_mode();
+            let comment = &reopened.review_comments[0];
+            let link = comment.provider.as_ref().unwrap();
+            let case = format!("{change}, {remote} on the provider");
+            assert_eq!(link.thread_id.as_deref(), Some("thread"), "{case}");
+            assert_eq!(comment.resolved, resolved, "{case}");
+            assert_eq!(link.resolved_dirty, pending, "{case}");
+            let known = remote || change == "resolve and push";
+            assert_eq!(link.thread_resolved, Some(known), "{case}");
+            assert_eq!(link.sync_state, sync_state, "{case}");
+            assert_eq!(comment.deleted, change == "delete", "{case}");
+            assert_eq!(comment.body == "edited", change == "edit", "{case}");
+            assert_ne!(comment.body, "edited on the provider", "{case}");
+            let _ = std::fs::remove_dir_all(base);
+        }
     }
 
     #[test]

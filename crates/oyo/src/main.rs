@@ -6167,7 +6167,7 @@ where
             .entry(thread_id.to_string())
             .or_default()
             .push((comment.id, comment.resolved));
-        if comment.resolved != remote_resolved {
+        if comment.resolved != remote_resolved || provider.resolved_dirty {
             if let Some(existing) = pending_threads.insert(thread_id.to_string(), comment.resolved)
             {
                 if existing != comment.resolved {

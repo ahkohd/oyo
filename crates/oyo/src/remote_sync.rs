@@ -322,9 +322,9 @@ impl RemoteReviewContext {
                 && comment.provider.as_ref().is_some_and(|provider| {
                     provider.api_kind == "review"
                         && provider.thread_id.is_some()
-                        && provider
-                            .thread_resolved
-                            .is_some_and(|remote| remote != comment.resolved)
+                        && provider.thread_resolved.is_some_and(|remote| {
+                            remote != comment.resolved || provider.resolved_dirty
+                        })
                 });
             for (pending, reviewed) in [
                 (content_pending, comment.pending_snapshot.as_ref()),
